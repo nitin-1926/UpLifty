@@ -19,3 +19,5 @@ coverage/
 # Environment variables
 .env
 .npmrc
+# Packed tarballs
+*.tgz
