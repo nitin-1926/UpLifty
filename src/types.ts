@@ -34,3 +34,29 @@ export interface UploadTicket {
 	/** Unix epoch milliseconds after which this ticket is worthless. */
 	expiresAt: number;
 }
+
+/** Emitted repeatedly during an upload. */
+export interface ProgressEvent {
+	/** Bytes transferred so far. */
+	loaded: number;
+	/** Total bytes to transfer. */
+	total: number;
+	/** Integer 0-100. */
+	percent: number;
+}
+
+/** Returned once an upload has succeeded. */
+export interface UploadResult {
+	/** The object key the file was written to. */
+	key: string;
+	/** Public URL, when the bucket exposes one. */
+	url?: string;
+	/** Original file name as supplied by the browser. */
+	fileName: string;
+	/** Size in bytes. */
+	size: number;
+	/** Content type used for the upload. */
+	contentType: string;
+	/** ETag returned by the storage provider, when it exposes one. */
+	etag?: string;
+}
