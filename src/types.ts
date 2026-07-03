@@ -60,3 +60,12 @@ export interface UploadResult {
 	/** ETag returned by the storage provider, when it exposes one. */
 	etag?: string;
 }
+
+/** Metadata the client sends to the server when asking for a ticket. */
+export interface TicketRequest {
+	fileName: string;
+	contentType: string;
+	size: number;
+	/** Arbitrary passthrough, e.g. `{ userId, albumId }`. */
+	metadata?: Record<string, string>;
+}
