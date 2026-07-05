@@ -51,3 +51,7 @@ export const guessContentType = (fileName: string): string => {
 	const extension = fileName.includes('.') ? fileName.split('.').pop()?.toLowerCase() : undefined;
 	return (extension && EXTENSION_TYPES[extension]) || DEFAULT_CONTENT_TYPE;
 };
+
+/** The content type to sign for a file: what the browser reported, else a guess. */
+export const resolveContentType = (file: { name: string; type?: string }): string =>
+	file.type && file.type.length > 0 ? file.type : guessContentType(file.name);
