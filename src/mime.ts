@@ -1,0 +1,53 @@
+/**
+ * Browsers leave `File.type` empty more often than you would expect - notably
+ * for uncommon extensions and for files dragged from some archive tools. This
+ * fills the gap so the signed content type is never blank.
+ */
+// Null-prototype: a plain object literal would resolve `EXTENSION_TYPES['constructor']`
+// up the prototype chain and return a function, which is truthy and therefore
+// defeats the fallback below. A file named `report.constructor` would then carry
+// a function as its "content type" - which JSON.stringify silently drops, and
+// which throws a raw TypeError on `.toLowerCase()`.
+const EXTENSION_TYPES: Record<string, string> = Object.assign(Object.create(null), {
+	avif: 'image/avif',
+	bmp: 'image/bmp',
+	csv: 'text/csv',
+	doc: 'application/msword',
+	docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+	gif: 'image/gif',
+	gz: 'application/gzip',
+	heic: 'image/heic',
+	html: 'text/html',
+	ico: 'image/x-icon',
+	jpeg: 'image/jpeg',
+	jpg: 'image/jpeg',
+	json: 'application/json',
+	m4a: 'audio/mp4',
+	md: 'text/markdown',
+	mov: 'video/quicktime',
+	mp3: 'audio/mpeg',
+	mp4: 'video/mp4',
+	ogg: 'audio/ogg',
+	pdf: 'application/pdf',
+	png: 'image/png',
+	ppt: 'application/vnd.ms-powerpoint',
+	pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+	svg: 'image/svg+xml',
+	tiff: 'image/tiff',
+	txt: 'text/plain',
+	wav: 'audio/wav',
+	webm: 'video/webm',
+	webp: 'image/webp',
+	xls: 'application/vnd.ms-excel',
+	xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+	xml: 'application/xml',
+	zip: 'application/zip',
+});
+
+export const DEFAULT_CONTENT_TYPE = 'application/octet-stream';
+
+/** Best-effort content type from a file name. Never throws, never returns empty. */
+export const guessContentType = (fileName: string): string => {
+	const extension = fileName.includes('.') ? fileName.split('.').pop()?.toLowerCase() : undefined;
+	return (extension && EXTENSION_TYPES[extension]) || DEFAULT_CONTENT_TYPE;
+};
