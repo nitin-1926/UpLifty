@@ -6,13 +6,5 @@
 	"useTabs": true,
 	"semi": true,
 	"arrowParens": "avoid",
-	"bracketSpacing": true,
-	"overrides": [
-		{
-			"files": "*.tsx",
-			"options": {
-				"parser": "typescript"
-			}
-		}
-	]
+	"bracketSpacing": true
 }
