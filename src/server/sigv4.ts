@@ -76,3 +76,16 @@ export const uriEncode = (value: string, encodeSlash = true): string => {
  * Derives the SigV4 signing key: four chained HMACs, each using the previous
  * digest as the key. Exported so tests can assert it against AWS's vector.
  */
+export const deriveSigningKey = async (
+	secretAccessKey: string,
+	dateStamp: string,
+	region: string,
+	service: string,
+): Promise<Uint8Array> => {
+	const kDate = await hmac(encoder.encode(`AWS4${secretAccessKey}`), dateStamp);
+	const kRegion = await hmac(kDate, region);
+	const kService = await hmac(kRegion, service);
+	return hmac(kService, 'aws4_request');
+};
+
+/** Formats a Date as the two timestamp shapes SigV4 needs. */
