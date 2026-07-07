@@ -39,3 +39,40 @@ const toHex = (bytes: ArrayBuffer | Uint8Array): string => {
 	}
 	return out;
 };
+
+const sha256Hex = async (data: string): Promise<string> =>
+	toHex(await subtle().digest('SHA-256', encoder.encode(data)));
+
+const hmac = async (key: Uint8Array, data: string): Promise<Uint8Array> => {
+	const cryptoKey = await subtle().importKey('raw', key as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, [
+		'sign',
+	]);
+	return new Uint8Array(await subtle().sign('HMAC', cryptoKey, encoder.encode(data)));
+};
+
+/**
+ * Percent-encode per RFC 3986 as AWS requires. Note this is stricter than
+ * `encodeURIComponent`, which leaves `!'()*` unescaped.
+ *
+ * @param value - The raw string to encode.
+ * @param encodeSlash - When false, `/` passes through. Object key paths need this.
+ */
+export const uriEncode = (value: string, encodeSlash = true): string => {
+	let out = '';
+	for (const char of encoder.encode(value)) {
+		const c = String.fromCharCode(char);
+		if (/[A-Za-z0-9\-_.~]/.test(c)) {
+			out += c;
+		} else if (c === '/' && !encodeSlash) {
+			out += c;
+		} else {
+			out += `%${char.toString(16).toUpperCase().padStart(2, '0')}`;
+		}
+	}
+	return out;
+};
+
+/**
+ * Derives the SigV4 signing key: four chained HMACs, each using the previous
+ * digest as the key. Exported so tests can assert it against AWS's vector.
+ */
