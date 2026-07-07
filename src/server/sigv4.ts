@@ -89,3 +89,7 @@ export const deriveSigningKey = async (
 };
 
 /** Formats a Date as the two timestamp shapes SigV4 needs. */
+export const formatDates = (date: Date): { amzDate: string; dateStamp: string } => {
+	const amzDate = date.toISOString().replace(/[:-]|\.\d{3}/g, '');
+	return { amzDate, dateStamp: amzDate.slice(0, 8) };
+};
