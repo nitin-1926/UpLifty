@@ -56,3 +56,31 @@ export const assertSafeKey = (key: string): void => {
 		throw new UpliftyError('validation', 'Object key must not contain control characters');
 	}
 };
+
+/**
+ * Builds a collision-free object key.
+ *
+ * Two users uploading `photo.jpg` must not overwrite each other, so a random
+ * UUID always precedes the readable name. The original name is kept in the key
+ * because opaque keys make buckets miserable to debug.
+ *
+ * @param fileName - The client-supplied file name.
+ * @param prefix - Optional folder prefix, e.g. `avatars/`. A trailing slash is added if missing.
+ */
+export const generateKey = (fileName: string, prefix = ''): string => {
+	// Matches the WebCrypto guard in sigv4.ts, so an unsupported runtime fails
+	// with a UpliftyError naming the requirement rather than a raw TypeError.
+	if (typeof crypto === 'undefined' || typeof crypto.randomUUID !== 'function') {
+		throw new UpliftyError(
+			'config',
+			'crypto.randomUUID is unavailable. Uplifty needs Node 18+, Bun, Deno, or a secure browser context.',
+		);
+	}
+	const normalizedPrefix = prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix;
+	const key = `${normalizedPrefix}${crypto.randomUUID()}-${sanitizeFileName(fileName)}`;
+	assertSafeKey(key);
+	return key;
+};
+
+// `isContentTypeAllowed` lives in ../mime so the client and server share one
+// implementation - see the note there on why they must not diverge.
