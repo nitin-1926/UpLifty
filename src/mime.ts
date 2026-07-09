@@ -55,3 +55,26 @@ export const guessContentType = (fileName: string): string => {
 /** The content type to sign for a file: what the browser reported, else a guess. */
 export const resolveContentType = (file: { name: string; type?: string }): string =>
 	file.type && file.type.length > 0 ? file.type : guessContentType(file.name);
+
+/**
+ * Checks a content type against an allowlist supporting `type/*` wildcards.
+ * An empty or absent allowlist permits everything.
+ *
+ * Lives here, in the one module both halves already import, because the client
+ * runs this as a fast-fail preview of the server's decision. If the two copies
+ * ever disagreed, a file would pass in the browser and be rejected by the
+ * server - the exact confusion the client-side check exists to prevent.
+ *
+ * Note `image/*` matches `image/svg+xml`, which is a script-bearing format.
+ * Enumerate raster types explicitly if the bucket is publicly readable.
+ */
+export const isContentTypeAllowed = (contentType: string, allowed?: string[]): boolean => {
+	if (!allowed || allowed.length === 0) return true;
+	const normalized = contentType.toLowerCase().split(';')[0].trim();
+	return allowed.some(pattern => {
+		const p = pattern.toLowerCase().trim();
+		if (p === '*' || p === '*/*') return true;
+		if (p.endsWith('/*')) return normalized.startsWith(p.slice(0, -1));
+		return normalized === p;
+	});
+};
