@@ -50,3 +50,48 @@ describe('assertSafeKey', () => {
 		expect(() => assertSafeKey('a'.repeat(1025))).toThrow(/1-1024/);
 	});
 });
+
+describe('generateKey', () => {
+	it('never collides for identical file names', () => {
+		const keys = new Set(Array.from({ length: 200 }, () => generateKey('photo.jpg')));
+		expect(keys.size).toBe(200);
+	});
+
+	it('keeps the readable name so buckets stay debuggable', () => {
+		expect(generateKey('invoice.pdf')).toMatch(/-invoice\.pdf$/);
+	});
+
+	it('applies a prefix and adds the missing trailing slash', () => {
+		expect(generateKey('a.png', 'avatars')).toMatch(/^avatars\//);
+		expect(generateKey('a.png', 'avatars/')).toMatch(/^avatars\/[^/]+$/);
+	});
+
+	it('produces a key that passes its own safety check', () => {
+		expect(() => assertSafeKey(generateKey('../../etc/passwd', 'uploads/'))).not.toThrow();
+	});
+});
+
+describe('isContentTypeAllowed', () => {
+	it('allows everything when no list is configured', () => {
+		expect(isContentTypeAllowed('application/x-msdownload')).toBe(true);
+		expect(isContentTypeAllowed('application/x-msdownload', [])).toBe(true);
+	});
+
+	it('matches exact types', () => {
+		expect(isContentTypeAllowed('image/png', ['image/png'])).toBe(true);
+		expect(isContentTypeAllowed('image/gif', ['image/png'])).toBe(false);
+	});
+
+	it('supports type wildcards', () => {
+		expect(isContentTypeAllowed('image/webp', ['image/*'])).toBe(true);
+		expect(isContentTypeAllowed('video/mp4', ['image/*'])).toBe(false);
+	});
+
+	it('ignores parameters and casing', () => {
+		expect(isContentTypeAllowed('TEXT/PLAIN; charset=utf-8', ['text/plain'])).toBe(true);
+	});
+
+	it('does not let a prefix match sneak past', () => {
+		expect(isContentTypeAllowed('image/png-evil', ['image/png'])).toBe(false);
+	});
+});
