@@ -1,0 +1,128 @@
+import { UpliftyError } from '../errors';
+import type { UploadTicket } from '../types';
+import { isContentTypeAllowed } from '../mime';
+import { assertSafeKey, generateKey } from './keys';
+import { presign, uriEncode } from './sigv4';
+
+/** Headers a browser sets itself and refuses to let scripts override. */
+const BROWSER_CONTROLLED_HEADERS = new Set(['host', 'content-length']);
+
+/** S3 bucket naming rules, which are also what keeps a bucket out of the host. */
+const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+/** RFC 7230 token characters - the only thing legal in an HTTP header name. */
+const HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
+
+/** Control characters, which must never reach a header value or a signed string. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+export interface S3Options {
+	accessKeyId: string;
+	secretAccessKey: string;
+	/** For STS / assumed-role credentials. */
+	sessionToken?: string;
+	region: string;
+	bucket: string;
+	/**
+	 * Custom S3-compatible endpoint, e.g. `https://<account>.r2.cloudflarestorage.com`.
+	 * Omit for AWS S3. A path component is preserved, which Supabase needs.
+	 */
+	endpoint?: string;
+	/**
+	 * Use `endpoint/bucket/key` instead of `bucket.endpoint/key`.
+	 * Required by MinIO, Cloudflare R2 and Supabase.
+	 */
+	forcePathStyle?: boolean;
+	/**
+	 * Base URL objects are publicly readable at, e.g. a CDN domain. When omitted
+	 * the canonical object URL is used, which will 403 on a private bucket - use
+	 * `createDownloadUrl()` for those.
+	 */
+	publicUrl?: string;
+	/** Default key prefix for generated keys, e.g. `uploads/`. */
+	prefix?: string;
+	/** Default ticket lifetime in seconds. Defaults to 900 (15 minutes). */
+	expiresIn?: number;
+	/**
+	 * Largest upload permitted, in bytes. Enforced twice: rejected here before
+	 * signing, and bound into the signature via `content-length` so a client
+	 * cannot exceed the size it declared.
+	 */
+	maxSize?: number;
+	/** Allowlist of content types. Supports `image/*` wildcards. Empty means allow all. */
+	allowedContentTypes?: string[];
+}
+
+export interface CreateUploadTicketOptions {
+	/** Original file name. Used to build the key and choose an extension. */
+	fileName: string;
+	/** MIME type. Bound into the signature - the client must send it verbatim. */
+	contentType: string;
+	/** Exact byte length. Bound into the signature. */
+	size: number;
+	/** Explicit key. When omitted a collision-free one is generated from `fileName`. */
+	key?: string;
+	/** Overrides the instance prefix for this ticket only. */
+	prefix?: string;
+	/** Overrides the instance lifetime for this ticket only. */
+	expiresIn?: number;
+	/**
+	 * Written as `x-amz-meta-*` headers. The client must echo them, so every key
+	 * used here must also appear in the bucket's CORS `AllowedHeaders`.
+	 */
+	metadata?: Record<string, string>;
+}
+
+/**
+ * Mints presigned tickets for AWS S3 and any S3-compatible backend.
+ *
+ * This class holds your secret key and must only ever be constructed on a
+ * server, an edge function, or another trusted runtime - never in browser code.
+ */
+export class S3 {
+	private readonly options: Required<Pick<S3Options, 'region' | 'bucket' | 'expiresIn' | 'prefix'>> & S3Options;
+
+	constructor(options: S3Options) {
+		const missing = (['accessKeyId', 'secretAccessKey', 'region', 'bucket'] as const).filter(k => !options[k]);
+		if (missing.length > 0) {
+			throw new UpliftyError('config', `S3 requires: ${missing.join(', ')}`);
+		}
+		// The bucket is concatenated into a hostname, so an unvalidated one is a
+		// way to redirect a signed request somewhere else entirely - and
+		// `deleteObject` makes that a request your server actually sends. This
+		// only matters when the bucket is tenant-supplied, which is exactly what
+		// "bring your own bucket" products do.
+		if (!BUCKET_PATTERN.test(options.bucket)) {
+			throw new UpliftyError(
+				'config',
+				`bucket "${options.bucket}" is not a valid S3 bucket name (lowercase letters, digits, dots and hyphens; 3-63 characters)`,
+			);
+		}
+		if (options.endpoint !== undefined) {
+			let parsed: URL;
+			try {
+				parsed = new URL(options.endpoint);
+			} catch {
+				throw new UpliftyError('config', `endpoint is not a valid URL: "${options.endpoint}"`);
+			}
+			if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+				throw new UpliftyError(
+					'config',
+					'endpoint must not carry credentials, a query string, or a fragment',
+				);
+			}
+			if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+				throw new UpliftyError('config', `endpoint must be http or https, got "${parsed.protocol}"`);
+			}
+		}
+		// Not `{ expiresIn: 900, ...options }`: a spread lets an explicit
+		// `expiresIn: undefined` overwrite the default, which the `Required<>`
+		// type then lies about. That produced `X-Amz-Expires=undefined` and a
+		// NaN `expiresAt`, which silently disables the client's expiry guards.
+		this.options = {
+			...options,
+			expiresIn: options.expiresIn ?? 900,
+			prefix: options.prefix ?? '',
+		};
+	}
