@@ -126,3 +126,51 @@ export class S3 {
 			prefix: options.prefix ?? '',
 		};
 	}
+
+	/**
+	 * Resolves the host and path for an object key, honouring custom endpoints
+	 * and path-style addressing.
+	 */
+	private resolveTarget(key: string): { host: string; protocol: string; path: string; objectUrl: string } {
+		const { bucket, region, endpoint, forcePathStyle } = this.options;
+
+		// The signed path is percent-encoded, so the plain-text object URL has to
+		// be too. Otherwise a key containing `#` or `?` silently addresses a
+		// different object than the one that was signed.
+		const encodedKey = uriEncode(key, false);
+
+		if (!endpoint) {
+			// AWS S3, virtual-hosted style.
+			const host = `${bucket}.s3.${region}.amazonaws.com`;
+			return { host, protocol: 'https:', path: `/${key}`, objectUrl: `https://${host}/${encodedKey}` };
+		}
+
+		// Already validated in the constructor; this cannot throw.
+		const parsed = new URL(endpoint);
+		// Carry the scheme through. Dropping it silently rewrote `http://` to
+		// `https://`, which broke every local MinIO setup with a TLS error that
+		// pointed nowhere near the cause.
+		const scheme = parsed.protocol;
+		// Supabase's S3 endpoint lives under /storage/v1/s3, so keep the base path.
+		const basePath = parsed.pathname.replace(/\/+$/, '');
+
+		if (forcePathStyle) {
+			const path = `${basePath}/${bucket}/${key}`;
+			return {
+				host: parsed.host,
+				protocol: scheme,
+				path,
+				objectUrl: `${scheme}//${parsed.host}${basePath}/${bucket}/${encodedKey}`,
+			};
+		}
+		const host = `${bucket}.${parsed.host}`;
+		const path = `${basePath}/${key}`;
+		return { host, protocol: scheme, path, objectUrl: `${scheme}//${host}${basePath}/${encodedKey}` };
+	}
+
+	/** Where an object is publicly readable, given the configured CDN base. */
+	private resolvePublicUrl(key: string, objectUrl: string): string {
+		const { publicUrl } = this.options;
+		if (!publicUrl) return objectUrl;
+		return `${publicUrl.replace(/\/+$/, '')}/${uriEncode(key, false)}`;
+	}
