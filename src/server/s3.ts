@@ -220,3 +220,74 @@ export class S3 {
 			);
 		}
 	}
+
+	/**
+	 * Mints a ticket the browser can redeem to upload one file directly to
+	 * storage. Your credentials never leave this process.
+	 *
+	 * @throws {UpliftyError} with code `validation` if the file breaks a configured constraint.
+	 */
+	async createUploadTicket(options: CreateUploadTicketOptions): Promise<UploadTicket> {
+		this.validate(options);
+
+		const { fileName, contentType, size, metadata } = options;
+		const expiresIn = options.expiresIn ?? this.options.expiresIn;
+		const prefix = options.prefix ?? this.options.prefix;
+		const key = options.key ?? generateKey(fileName, prefix);
+		assertSafeKey(key);
+
+		// Defence in depth against the most damaging way to misuse this API:
+		// spreading a request body straight into these options, which lets a
+		// client name any `key` it likes and overwrite another tenant's object.
+		// A generated key is inside the prefix by construction; an explicit one
+		// has to prove it.
+		if (options.key !== undefined && prefix) {
+			const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
+			if (!key.startsWith(normalized)) {
+				throw new UpliftyError(
+					'validation',
+					`Explicit key "${key}" must start with the configured prefix "${normalized}". Never build a key from unvalidated client input.`,
+				);
+			}
+		}
+
+		const { host, protocol, path, objectUrl } = this.resolveTarget(key);
+
+		// Binding these into the signature is what makes the ticket safe to hand
+		// out: the client cannot change the type it declared, nor upload more
+		// bytes than it said it would.
+		const signedHeaders: Record<string, string> = {
+			'content-type': contentType,
+			'content-length': String(size),
+		};
+		for (const [name, value] of Object.entries(metadata ?? {})) {
+			signedHeaders[`x-amz-meta-${name.toLowerCase()}`] = value;
+		}
+
+		const url = await presign({
+			method: 'PUT',
+			host,
+			protocol,
+			path,
+			region: this.options.region,
+			accessKeyId: this.options.accessKeyId,
+			secretAccessKey: this.options.secretAccessKey,
+			sessionToken: this.options.sessionToken,
+			expiresIn,
+			headers: signedHeaders,
+		});
+
+		// Hand back only the headers a browser will actually let us set.
+		const headers = Object.fromEntries(
+			Object.entries(signedHeaders).filter(([name]) => !BROWSER_CONTROLLED_HEADERS.has(name)),
+		);
+
+		return {
+			method: 'PUT',
+			url,
+			headers,
+			key,
+			publicUrl: this.resolvePublicUrl(key, objectUrl),
+			expiresAt: Date.now() + expiresIn * 1000,
+		};
+	}
