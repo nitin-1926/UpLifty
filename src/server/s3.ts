@@ -174,3 +174,49 @@ export class S3 {
 		if (!publicUrl) return objectUrl;
 		return `${publicUrl.replace(/\/+$/, '')}/${uriEncode(key, false)}`;
 	}
+
+	private validate(options: CreateUploadTicketOptions): void {
+		const { fileName, contentType, size, metadata } = options;
+		const { maxSize, allowedContentTypes } = this.options;
+
+		if (!fileName) {
+			throw new UpliftyError('validation', 'fileName is required');
+		}
+		if (!contentType) {
+			throw new UpliftyError('validation', 'contentType is required');
+		}
+		// contentType is signed and handed back for the client to set as a
+		// header. A newline in it splits the canonical-headers block and, in any
+		// lenient HTTP client, injects a header.
+		if (CONTROL_CHARS.test(contentType)) {
+			throw new UpliftyError('validation', 'contentType must not contain control characters');
+		}
+		for (const [name, value] of Object.entries(metadata ?? {})) {
+			// Metadata names become header names verbatim. Without this a `;`
+			// splits the SignedHeaders list and a CRLF lands inside a header name.
+			if (!HEADER_NAME_PATTERN.test(name)) {
+				throw new UpliftyError(
+					'validation',
+					`metadata key "${name}" is not a valid HTTP header name (letters, digits and !#$%&'*+-.^_\`|~)`,
+				);
+			}
+			if (CONTROL_CHARS.test(value)) {
+				throw new UpliftyError(
+					'validation',
+					`metadata value for "${name}" must not contain control characters`,
+				);
+			}
+		}
+		if (!Number.isInteger(size) || size < 0) {
+			throw new UpliftyError('validation', `size must be a non-negative integer, got ${size}`);
+		}
+		if (maxSize !== undefined && size > maxSize) {
+			throw new UpliftyError('validation', `File is ${size} bytes, which exceeds the ${maxSize} byte limit`);
+		}
+		if (!isContentTypeAllowed(contentType, allowedContentTypes)) {
+			throw new UpliftyError(
+				'validation',
+				`Content type "${contentType}" is not allowed. Permitted: ${allowedContentTypes?.join(', ')}`,
+			);
+		}
+	}
