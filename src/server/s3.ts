@@ -291,3 +291,61 @@ export class S3 {
 			expiresAt: Date.now() + expiresIn * 1000,
 		};
 	}
+
+	/**
+	 * Presigned GET URL for reading an object from a private bucket.
+	 *
+	 * @param expiresIn - Lifetime in seconds. Defaults to the instance setting.
+	 */
+	async createDownloadUrl(key: string, expiresIn?: number): Promise<string> {
+		assertSafeKey(key);
+		const { host, protocol, path } = this.resolveTarget(key);
+		return presign({
+			method: 'GET',
+			host,
+			protocol,
+			path,
+			region: this.options.region,
+			accessKeyId: this.options.accessKeyId,
+			secretAccessKey: this.options.secretAccessKey,
+			sessionToken: this.options.sessionToken,
+			expiresIn: expiresIn ?? this.options.expiresIn,
+		});
+	}
+
+	/**
+	 * Deletes an object. Unlike the other methods this performs a network
+	 * request, since deletion has no browser half.
+	 */
+	async deleteObject(key: string): Promise<void> {
+		assertSafeKey(key);
+		const { host, protocol, path } = this.resolveTarget(key);
+		const url = await presign({
+			method: 'DELETE',
+			host,
+			protocol,
+			path,
+			region: this.options.region,
+			accessKeyId: this.options.accessKeyId,
+			secretAccessKey: this.options.secretAccessKey,
+			sessionToken: this.options.sessionToken,
+			expiresIn: 60,
+		});
+
+		// The one method here that performs real network I/O, so it is also the
+		// one that can throw a raw TypeError on DNS/TLS/offline failures.
+		let response: Response;
+		try {
+			response = await fetch(url, { method: 'DELETE' });
+		} catch (error) {
+			throw new UpliftyError('upload', `Could not reach storage to delete "${key}"`, { cause: error });
+		}
+		// S3 returns 204 on success, and also on deleting something absent.
+		if (!response.ok && response.status !== 404) {
+			throw new UpliftyError('upload', `Failed to delete "${key}": ${response.status} ${response.statusText}`, {
+				status: response.status,
+				response: (await response.text().catch(() => '')).slice(0, 500),
+			});
+		}
+	}
+}
