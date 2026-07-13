@@ -65,3 +65,15 @@ export const Backblaze = (options: PresetOptions & { region: string }): S3 =>
 		endpoint: `https://s3.${options.region}.backblazeb2.com`,
 	});
 
+/**
+ * Wasabi.
+ *
+ * @param region - Wasabi region, e.g. `us-east-1`, `eu-central-1`.
+ */
+export const Wasabi = (options: PresetOptions & { region: string }): S3 =>
+	new S3({
+		...options,
+		region: options.region,
+		endpoint: `https://s3.${options.region}.wasabisys.com`,
+	});
+
