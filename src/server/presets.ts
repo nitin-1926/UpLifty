@@ -53,3 +53,15 @@ export const MinIO = (options: PresetOptions & { endpoint: string }): S3 =>
 		forcePathStyle: true,
 	});
 
+/**
+ * Backblaze B2 via its S3-compatible API.
+ *
+ * @param region - B2 region, e.g. `us-west-004`.
+ */
+export const Backblaze = (options: PresetOptions & { region: string }): S3 =>
+	new S3({
+		...options,
+		region: options.region,
+		endpoint: `https://s3.${options.region}.backblazeb2.com`,
+	});
+
