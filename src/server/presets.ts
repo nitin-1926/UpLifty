@@ -39,3 +39,17 @@ export const Spaces = (options: PresetOptions & { region: string }): S3 =>
 		publicUrl: options.publicUrl ?? `https://${options.bucket}.${options.region}.digitaloceanspaces.com`,
 	});
 
+/**
+ * MinIO or any self-hosted S3-compatible server. Path-style addressing, since
+ * self-hosted deployments rarely have wildcard DNS.
+ *
+ * @param endpoint - Full base URL of the server, e.g. `https://minio.example.com`.
+ */
+export const MinIO = (options: PresetOptions & { endpoint: string }): S3 =>
+	new S3({
+		...options,
+		region: options.region ?? 'us-east-1',
+		endpoint: options.endpoint,
+		forcePathStyle: true,
+	});
+
