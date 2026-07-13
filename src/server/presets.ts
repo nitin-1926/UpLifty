@@ -26,3 +26,16 @@ export const R2 = (options: PresetOptions & { accountId: string }): S3 => {
 	});
 };
 
+/**
+ * DigitalOcean Spaces.
+ *
+ * @param region - Spaces region slug, e.g. `nyc3`, `fra1`.
+ */
+export const Spaces = (options: PresetOptions & { region: string }): S3 =>
+	new S3({
+		...options,
+		region: options.region,
+		endpoint: `https://${options.region}.digitaloceanspaces.com`,
+		publicUrl: options.publicUrl ?? `https://${options.bucket}.${options.region}.digitaloceanspaces.com`,
+	});
+
