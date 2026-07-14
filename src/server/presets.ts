@@ -87,3 +87,21 @@ export const Tigris = (options: PresetOptions): S3 =>
 		endpoint: 'https://fly.storage.tigris.dev',
 	});
 
+/**
+ * Supabase Storage through its S3-compatible endpoint.
+ *
+ * Credentials are the S3 access keys from Project Settings → Storage, not your
+ * anon or service-role JWT.
+ *
+ * @param projectRef - Your project reference, the subdomain of your Supabase URL.
+ */
+export const Supabase = (options: PresetOptions & { projectRef: string; region: string }): S3 => {
+	const { projectRef, ...rest } = options;
+	return new S3({
+		...rest,
+		region: rest.region,
+		endpoint: `https://${projectRef}.supabase.co/storage/v1/s3`,
+		forcePathStyle: true,
+		publicUrl: rest.publicUrl ?? `https://${projectRef}.supabase.co/storage/v1/object/public/${rest.bucket}`,
+	});
+};
