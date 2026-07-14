@@ -129,3 +129,86 @@ describe('createUploadTicket validation', () => {
 		);
 	});
 });
+
+describe('endpoint and addressing resolution', () => {
+	it('uses virtual-hosted style for AWS', async () => {
+		const ticket = await s3.createUploadTicket({ ...png, key: 'k.png' });
+		expect(new URL(ticket.url).host).toBe('my-bucket.s3.us-east-1.amazonaws.com');
+		expect(new URL(ticket.url).pathname).toBe('/k.png');
+	});
+
+	it('uses path style for R2', async () => {
+		const ticket = await R2({ ...credentials, accountId: 'acct123', bucket: 'media' }).createUploadTicket({
+			...png,
+			key: 'k.png',
+		});
+		const url = new URL(ticket.url);
+		expect(url.host).toBe('acct123.r2.cloudflarestorage.com');
+		expect(url.pathname).toBe('/media/k.png');
+	});
+
+	it('uses path style for MinIO', async () => {
+		const ticket = await MinIO({
+			...credentials,
+			endpoint: 'https://minio.example.com',
+			bucket: 'media',
+		}).createUploadTicket({ ...png, key: 'k.png' });
+		expect(new URL(ticket.url).pathname).toBe('/media/k.png');
+	});
+
+	it('preserves the base path of the Supabase endpoint', async () => {
+		const ticket = await Supabase({
+			...credentials,
+			projectRef: 'abcdefgh',
+			region: 'us-east-1',
+			bucket: 'avatars',
+		}).createUploadTicket({ ...png, key: 'k.png' });
+		const url = new URL(ticket.url);
+		expect(url.host).toBe('abcdefgh.supabase.co');
+		expect(url.pathname).toBe('/storage/v1/s3/avatars/k.png');
+	});
+
+	it('uses virtual-hosted style for Spaces', async () => {
+		const ticket = await Spaces({ ...credentials, region: 'nyc3', bucket: 'media' }).createUploadTicket({
+			...png,
+			key: 'k.png',
+		});
+		expect(new URL(ticket.url).host).toBe('media.nyc3.digitaloceanspaces.com');
+	});
+});
+
+describe('publicUrl', () => {
+	it('falls back to the canonical object URL', async () => {
+		const ticket = await s3.createUploadTicket({ ...png, key: 'k.png' });
+		expect(ticket.publicUrl).toBe('https://my-bucket.s3.us-east-1.amazonaws.com/k.png');
+	});
+
+	it('uses a configured CDN base and tolerates a trailing slash', async () => {
+		const cdn = new S3({ ...credentials, region: 'us-east-1', bucket: 'buk', publicUrl: 'https://cdn.example.com/' });
+		const ticket = await cdn.createUploadTicket({ ...png, key: 'k.png' });
+		expect(ticket.publicUrl).toBe('https://cdn.example.com/k.png');
+	});
+
+	it('defaults Supabase to its public object URL', async () => {
+		const ticket = await Supabase({
+			...credentials,
+			projectRef: 'abcdefgh',
+			region: 'us-east-1',
+			bucket: 'avatars',
+		}).createUploadTicket({ ...png, key: 'k.png' });
+		expect(ticket.publicUrl).toBe('https://abcdefgh.supabase.co/storage/v1/object/public/avatars/k.png');
+	});
+});
+
+describe('createDownloadUrl', () => {
+	it('signs a GET for a private object', async () => {
+		const url = new URL(await s3.createDownloadUrl('private/report.pdf', 300));
+		expect(url.pathname).toBe('/private/report.pdf');
+		expect(url.searchParams.get('X-Amz-Expires')).toBe('300');
+		expect(url.searchParams.get('X-Amz-SignedHeaders')).toBe('host');
+	});
+
+	it('applies the same key safety checks', async () => {
+		await expect(s3.createDownloadUrl('../secret')).rejects.toThrow(/relative path/);
+	});
+});
