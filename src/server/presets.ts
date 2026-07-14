@@ -77,3 +77,13 @@ export const Wasabi = (options: PresetOptions & { region: string }): S3 =>
 		endpoint: `https://s3.${options.region}.wasabisys.com`,
 	});
 
+/**
+ * Tigris (Fly.io object storage). Region is always `auto`.
+ */
+export const Tigris = (options: PresetOptions): S3 =>
+	new S3({
+		...options,
+		region: options.region ?? 'auto',
+		endpoint: 'https://fly.storage.tigris.dev',
+	});
+
