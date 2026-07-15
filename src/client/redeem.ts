@@ -69,3 +69,49 @@ export const redeemTicket = (
 
 		if (onProgress) {
 			xhr.upload.onprogress = event => {
+				const total = event.lengthComputable ? event.total : file.size;
+				onProgress({ loaded: event.loaded, total, percent: percentOf(event.loaded, total) });
+			};
+		}
+
+		xhr.onload = () => {
+			cleanup();
+			if (xhr.status >= 200 && xhr.status < 300) {
+				// Reported separately from onprogress: some browsers skip the final tick.
+				onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+				resolve({ etag: xhr.getResponseHeader('ETag')?.replace(/"/g, '') ?? undefined });
+				return;
+			}
+			reject(
+				new UpliftyError('upload', `Storage provider rejected the upload: ${xhr.status} ${xhr.statusText}`, {
+					status: xhr.status,
+					response: xhr.responseText?.slice(0, 500),
+				}),
+			);
+		};
+
+		xhr.onerror = () => {
+			cleanup();
+			// The browser withholds details on cross-origin failures; the usual
+			// cause by far is a missing CORS rule on the bucket.
+			reject(
+				new UpliftyError(
+					'upload',
+					'Network error during upload. If this is reproducible, check the CORS configuration on your bucket.',
+				),
+			);
+		};
+
+		xhr.ontimeout = () => {
+			cleanup();
+			reject(new UpliftyError('upload', `Upload timed out after ${timeout}ms`));
+		};
+
+		xhr.onabort = () => {
+			cleanup();
+			reject(new UpliftyError('aborted', 'Upload aborted'));
+		};
+
+		xhr.send(file);
+	});
+};
