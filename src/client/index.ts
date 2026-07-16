@@ -159,3 +159,16 @@ export class Uplifty {
 		}
 		return ticket;
 	}
+
+	private precheck(file: File, contentType: string): void {
+		const { maxSize, allowedContentTypes } = this.options;
+		if (maxSize !== undefined && file.size > maxSize) {
+			throw new UpliftyError(
+				'validation',
+				`"${file.name}" is ${file.size} bytes, over the ${maxSize} byte limit`,
+			);
+		}
+		if (!isContentTypeAllowed(contentType, allowedContentTypes)) {
+			throw new UpliftyError('validation', `"${file.name}" has disallowed type "${contentType}"`);
+		}
+	}
