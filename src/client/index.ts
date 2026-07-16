@@ -172,3 +172,63 @@ export class Uplifty {
 			throw new UpliftyError('validation', `"${file.name}" has disallowed type "${contentType}"`);
 		}
 	}
+
+	/**
+	 * Uploads one file: fetch a ticket, send the bytes, retry transient failures.
+	 *
+	 * @throws {UpliftyError} `aborted` on cancel, `validation` on a failed
+	 * pre-check, `ticket` if the server would not issue one, `upload` if storage
+	 * rejected the bytes.
+	 */
+	async upload(file: File, options: UploadOptions = {}): Promise<UploadResult> {
+		const { onProgress, signal, metadata } = options;
+		const contentType = resolveContentType(file);
+		this.precheck(file, contentType);
+
+		const request: TicketRequest = { fileName: file.name, contentType, size: file.size, metadata };
+		// A negative value would skip the loop entirely and `throw undefined`.
+		const retries = Math.max(0, this.options.retries ?? 2);
+		let ticket: UploadTicket | undefined;
+		let lastError: unknown;
+
+		for (let attempt = 0; attempt <= retries; attempt++) {
+			if (attempt > 0) {
+				await wait((this.options.retryDelay ?? 500) * 2 ** (attempt - 1), signal);
+			}
+
+			try {
+				// Inside the loop: fetching the ticket is a network call to your
+				// server and fails transiently like any other. It used to sit
+				// outside, so `isRetryable` classified `ticket` errors as
+				// retryable while nothing could ever act on that. A ticket
+				// already in hand is reused unless it is close to expiry.
+				if (!ticket || Date.now() >= ticket.expiresAt - 5_000) {
+					ticket = await this.requestTicket(request, signal);
+				}
+
+				const { etag } = await redeemTicket(ticket, file, {
+					onProgress,
+					signal,
+					timeout: this.options.timeout,
+				});
+				return {
+					key: ticket.key,
+					url: ticket.publicUrl,
+					fileName: file.name,
+					size: file.size,
+					contentType,
+					etag,
+				};
+			} catch (error) {
+				lastError = error;
+				if (!isRetryable(error, ticket)) throw error;
+				// Anything that indicts the ticket itself invalidates it, so the
+				// next attempt mints a fresh one rather than replaying a dead URL.
+				if (isUpliftyError(error) && (error.code === 'ticket' || error.code === 'expired' || error.status === 403)) {
+					ticket = undefined;
+				}
+			}
+		}
+
+		throw lastError;
+	}
