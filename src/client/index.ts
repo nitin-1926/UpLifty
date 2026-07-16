@@ -232,3 +232,88 @@ export class Uplifty {
 
 		throw lastError;
 	}
+
+	/**
+	 * Uploads many files with a bounded number in flight.
+	 *
+	 * Rejects on the first failure and stops starting new uploads. Files that
+	 * already finished are reported through `onFileComplete` before the throw,
+	 * so you can clean up orphans if you need to.
+	 *
+	 * @returns Results in the same order as `files`.
+	 */
+	async uploadAll(files: File[], options: UploadAllOptions = {}): Promise<UploadResult[]> {
+		const { onProgress, onFileProgress, onFileComplete, signal, metadata } = options;
+		if (files.length === 0) return [];
+
+		const limit = Math.max(1, options.concurrency ?? this.options.concurrency ?? 3);
+		const results = new Array<UploadResult>(files.length);
+
+		// Aggregate progress is byte-weighted, so one large file does not get the
+		// same share of the bar as one thumbnail.
+		const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+		const loadedPerFile = new Array<number>(files.length).fill(0);
+		let completed = 0;
+		const emitOverall = (): void => {
+			if (!onProgress) return;
+			const loaded = loadedPerFile.reduce((sum, n) => sum + n, 0);
+			onProgress({
+				loaded,
+				total: totalBytes,
+				// A batch of zero-byte files has nothing to weight, so fall back
+				// to counting files. Otherwise the bar sits at 0% through a
+				// perfectly successful upload.
+				percent:
+					totalBytes > 0
+						? Math.min(100, Math.round((loaded / totalBytes) * 100))
+						: Math.round((completed / files.length) * 100),
+			});
+		};
+
+		let cursor = 0;
+		// Shared across workers so the first failure stops the others from
+		// picking up more files. Without it, `Promise.all` would report the
+		// error while the remaining workers kept uploading in the background.
+		let aborted = false;
+
+		const worker = async (): Promise<void> => {
+			while (cursor < files.length && !aborted) {
+				const index = cursor++;
+				const file = files[index];
+				try {
+					const result = await this.upload(file, {
+						signal,
+						metadata,
+						onProgress: progress => {
+							// Clamped because XHR reports wire bytes, which for
+							// a multipart body exceed the file size and would
+							// push aggregate `loaded` past `total`.
+							loadedPerFile[index] = Math.min(progress.loaded, file.size);
+							onFileProgress?.(index, file, progress);
+							emitOverall();
+						},
+					});
+					results[index] = result;
+					loadedPerFile[index] = file.size;
+					completed++;
+					emitOverall();
+					onFileComplete?.(index, result);
+				} catch (error) {
+					aborted = true;
+					throw error;
+				}
+			}
+		};
+
+		// allSettled, not all: `Promise.all` rejects the moment one worker fails,
+		// while its siblings are still finishing a file. That made the contract
+		// documented above false - a sibling's `onFileComplete` fired after the
+		// caller had already seen the throw, so cleanup code could not see it.
+		// Waiting for every worker to wind down (the `aborted` flag stops them
+		// picking up more) means all callbacks precede the rethrow.
+		const settled = await Promise.allSettled(Array.from({ length: Math.min(limit, files.length) }, worker));
+		const failure = settled.find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+		if (failure) throw failure.reason;
+		return results;
+	}
+}
