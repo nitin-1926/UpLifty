@@ -1,43 +1,24 @@
 /**
- * Uplifty - A versatile and intuitive file upload library for cloud storage services
+ * Uplifty - direct-to-storage uploads from the browser.
  *
- * This library provides:
- * - Simple, minimal boilerplate API for file uploads
- * - Support for multiple storage providers (S3, and more coming soon)
- * - TypeScript-first with full type safety
- * - Progress tracking and metadata support
- * - Extensible architecture for custom providers
+ * This entry point is the browser half. It has zero dependencies and holds no
+ * credentials: it asks your server for an upload ticket, then sends the bytes
+ * straight to storage.
+ *
+ * The server half lives at `uplifty/server` and must never be imported here.
+ * The React hook lives at `uplifty/react`.
  *
  * @packageDocumentation
  */
 
-// Core exports
-export { Uplifty } from './core/uplifty';
+export { Uplifty, type UpliftyOptions, type UploadOptions, type UploadAllOptions, type TicketResolver } from './client';
 
-// Type exports
-export {
-	FolderPath,
-	ProgressCallback,
-	ProgressEvent,
-	S3Config,
-	S3StorageConfig,
-	StorageConfig,
-	StorageType,
-	UploadOptions,
-	UploadResult,
-	UploadStatus,
-	UpliftyConfig,
-} from './types';
+export { UpliftyError, isUpliftyError, type UpliftyErrorCode } from './errors';
 
-// Provider exports
-export { StorageProvider, BaseStorageConfig } from './providers/base';
-export { S3StorageProvider } from './providers/s3';
+// Documented in MIGRATION.md as the replacement for 1.x's `guessMimeType`.
+// `resolveContentType`, `DEFAULT_CONTENT_TYPE` and `redeemTicket` are
+// deliberately not exported: they are internals, and exporting them would be a
+// permanent commitment bought for no current use.
+export { guessContentType } from './mime';
 
-// Utility exports
-export {
-	generateUniqueId,
-	getDestinationFolder,
-	getFileExtension,
-	guessMimeType,
-	sanitizeFileName,
-} from './core/utils';
+export type { UploadTicket, UploadResult, ProgressEvent, TicketRequest } from './types';
