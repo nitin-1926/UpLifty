@@ -305,3 +305,68 @@ describe('abort', () => {
 		expect(FakeXHR.sent).toHaveLength(0);
 	});
 });
+
+describe('client-side prechecks', () => {
+	it('rejects an oversized file before asking for a ticket', async () => {
+		const client = new Uplifty({ getTicket: '/api/ticket', maxSize: 500 });
+
+		await expect(client.upload(makeFile('big.png', 1000))).rejects.toMatchObject({ code: 'validation' });
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('rejects a disallowed content type before asking for a ticket', async () => {
+		const client = new Uplifty({ getTicket: '/api/ticket', allowedContentTypes: ['video/*'] });
+
+		await expect(client.upload(makeFile())).rejects.toMatchObject({ code: 'validation' });
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+});
+
+describe('uploadAll', () => {
+	const files = () => [makeFile('a.png', 100), makeFile('b.png', 200), makeFile('c.png', 300)];
+
+	it('returns results in input order', async () => {
+		const results = await new Uplifty({ getTicket: '/api/ticket' }).uploadAll(files());
+		expect(results.map(r => r.fileName)).toEqual(['a.png', 'b.png', 'c.png']);
+	});
+
+	it('returns an empty array for no files without touching the network', async () => {
+		expect(await new Uplifty({ getTicket: '/api/ticket' }).uploadAll([])).toEqual([]);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('never exceeds the configured concurrency', async () => {
+		FakeXHR.scenarios = Array.from({ length: 6 }, () => ({ status: 200, delay: 20 }));
+		const many = Array.from({ length: 6 }, (_, i) => makeFile(`f${i}.png`, 100));
+
+		await new Uplifty({ getTicket: '/api/ticket', concurrency: 2 }).uploadAll(many);
+		expect(FakeXHR.peakInFlight).toBeLessThanOrEqual(2);
+	});
+
+	it('weights aggregate progress by bytes, not by file count', async () => {
+		const onProgress = vi.fn();
+		await new Uplifty({ getTicket: '/api/ticket', concurrency: 1 }).uploadAll(files(), { onProgress });
+
+		// 600 bytes total; after a.png (100) completes the bar must read 17%, not 33%.
+		expect(onProgress.mock.calls.map(c => c[0].percent)).toContain(17);
+		expect(onProgress.mock.lastCall?.[0].percent).toBe(100);
+	});
+
+	it('reports each file as it lands', async () => {
+		const onFileComplete = vi.fn();
+		await new Uplifty({ getTicket: '/api/ticket', concurrency: 1 }).uploadAll(files(), { onFileComplete });
+
+		expect(onFileComplete).toHaveBeenCalledTimes(3);
+		expect(onFileComplete.mock.calls[0][0]).toBe(0);
+		expect(onFileComplete.mock.calls[2][1].fileName).toBe('c.png');
+	});
+
+	it('stops starting new uploads once one fails', async () => {
+		FakeXHR.scenarios = [{ status: 403 }, { status: 200 }, { status: 200 }];
+		const client = new Uplifty({ getTicket: '/api/ticket', concurrency: 1, retries: 0 });
+
+		await expect(client.uploadAll(files())).rejects.toMatchObject({ code: 'upload' });
+		// The first file failed, so the second and third must never have been sent.
+		expect(FakeXHR.sent).toHaveLength(1);
+	});
+});
