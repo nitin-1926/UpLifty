@@ -280,3 +280,28 @@ describe('failure handling', () => {
 		expect(FakeXHR.sent).toHaveLength(1);
 	});
 });
+
+describe('abort', () => {
+	it('rejects with an aborted error when the signal fires mid-flight', async () => {
+		FakeXHR.scenarios = [{ status: 200, delay: 50 }];
+		const controller = new AbortController();
+		const promise = new Uplifty({ getTicket: '/api/ticket' }).upload(makeFile(), {
+			signal: controller.signal,
+		});
+
+		await Promise.resolve();
+		controller.abort();
+
+		await expect(promise).rejects.toMatchObject({ code: 'aborted' });
+	});
+
+	it('does not start at all when the signal is already aborted', async () => {
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			new Uplifty({ getTicket: () => ticketFor('k') }).upload(makeFile(), { signal: controller.signal }),
+		).rejects.toMatchObject({ code: 'aborted' });
+		expect(FakeXHR.sent).toHaveLength(0);
+	});
+});
