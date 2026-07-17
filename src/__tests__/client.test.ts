@@ -1,0 +1,282 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Uplifty } from '../client';
+import type { UploadTicket } from '../types';
+
+interface Scenario {
+	/** Omitted when `fail` is set - the request never produces a status. */
+	status?: number;
+	responseText?: string;
+	etag?: string;
+	/** Simulate a transport failure instead of an HTTP response. */
+	fail?: 'error' | 'timeout';
+	/** Milliseconds to hold the request open, for concurrency assertions. */
+	delay?: number;
+}
+
+/**
+ * Minimal XMLHttpRequest stand-in. jsdom ships one, but it insists on real
+ * sockets - and the point here is to assert progress, abort and retry behaviour,
+ * not network plumbing.
+ */
+class FakeXHR {
+	static scenarios: Scenario[] = [];
+	static sent: { method: string; url: string; headers: Record<string, string>; body: unknown }[] = [];
+	static inFlight = 0;
+	static peakInFlight = 0;
+
+	upload = { onprogress: null as null | ((e: { loaded: number; total: number; lengthComputable: boolean }) => void) };
+	onload: null | (() => void) = null;
+	onerror: null | (() => void) = null;
+	onabort: null | (() => void) = null;
+	ontimeout: null | (() => void) = null;
+
+	status = 0;
+	statusText = '';
+	responseText = '';
+	timeout = 0;
+
+	private method = '';
+	private url = '';
+	private headers: Record<string, string> = {};
+	private etag?: string;
+	private settled = false;
+	private timer?: ReturnType<typeof setTimeout>;
+
+	static reset(): void {
+		FakeXHR.scenarios = [];
+		FakeXHR.sent = [];
+		FakeXHR.inFlight = 0;
+		FakeXHR.peakInFlight = 0;
+	}
+
+	open(method: string, url: string): void {
+		this.method = method;
+		this.url = url;
+	}
+
+	setRequestHeader(name: string, value: string): void {
+		this.headers[name] = value;
+	}
+
+	getResponseHeader(name: string): string | null {
+		return name.toLowerCase() === 'etag' && this.etag ? `"${this.etag}"` : null;
+	}
+
+	send(body: unknown): void {
+		FakeXHR.sent.push({ method: this.method, url: this.url, headers: this.headers, body });
+		const scenario = FakeXHR.scenarios.shift() ?? { status: 200 };
+
+		FakeXHR.inFlight++;
+		FakeXHR.peakInFlight = Math.max(FakeXHR.peakInFlight, FakeXHR.inFlight);
+
+		const size = body instanceof Blob ? body.size : 100;
+		this.upload.onprogress?.({ loaded: Math.floor(size / 2), total: size, lengthComputable: true });
+
+		this.timer = setTimeout(() => {
+			if (this.settled) return;
+			this.settled = true;
+			FakeXHR.inFlight--;
+			if (scenario.fail === 'error') return this.onerror?.();
+			if (scenario.fail === 'timeout') return this.ontimeout?.();
+			this.status = scenario.status ?? 200;
+			this.statusText = this.status === 200 ? 'OK' : 'Error';
+			this.responseText = scenario.responseText ?? '';
+			this.etag = scenario.etag;
+			this.onload?.();
+		}, scenario.delay ?? 0);
+	}
+
+	abort(): void {
+		if (this.settled) return;
+		this.settled = true;
+		FakeXHR.inFlight--;
+		clearTimeout(this.timer);
+		this.onabort?.();
+	}
+}
+
+const ticketFor = (key: string, overrides: Partial<UploadTicket> = {}): UploadTicket => ({
+	method: 'PUT',
+	url: `https://bucket.s3.us-east-1.amazonaws.com/${key}?X-Amz-Signature=deadbeef`,
+	headers: { 'content-type': 'image/png' },
+	key,
+	publicUrl: `https://cdn.example.com/${key}`,
+	expiresAt: Date.now() + 900_000,
+	...overrides,
+});
+
+const makeFile = (name = 'cat.png', size = 1000): File => new File([new Uint8Array(size)], name, { type: 'image/png' });
+
+let fetchMock: ReturnType<typeof vi.fn>;
+
+beforeEach(() => {
+	FakeXHR.reset();
+	vi.stubGlobal('XMLHttpRequest', FakeXHR);
+	fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+		const request = JSON.parse(String(init.body)) as { fileName: string };
+		return {
+			ok: true,
+			status: 200,
+			statusText: 'OK',
+			json: async () => ticketFor(`uploads/${request.fileName}`),
+			text: async () => '',
+		} as unknown as Response;
+	});
+	vi.stubGlobal('fetch', fetchMock);
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('upload', () => {
+	it('requests a ticket describing the file, then PUTs to the signed URL', async () => {
+		const client = new Uplifty({ getTicket: '/api/ticket' });
+		const result = await client.upload(makeFile('cat.png', 1000));
+
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({
+			fileName: 'cat.png',
+			contentType: 'image/png',
+			size: 1000,
+			metadata: undefined,
+		});
+		expect(FakeXHR.sent[0].method).toBe('PUT');
+		expect(FakeXHR.sent[0].url).toContain('X-Amz-Signature=deadbeef');
+		expect(result).toMatchObject({
+			key: 'uploads/cat.png',
+			url: 'https://cdn.example.com/uploads/cat.png',
+			fileName: 'cat.png',
+			size: 1000,
+			contentType: 'image/png',
+		});
+	});
+
+	it('sends exactly the headers the ticket specified', async () => {
+		const client = new Uplifty({ getTicket: '/api/ticket' });
+		await client.upload(makeFile());
+		expect(FakeXHR.sent[0].headers).toEqual({ 'content-type': 'image/png' });
+	});
+
+	it('accepts a resolver function instead of an endpoint', async () => {
+		const getTicket = vi.fn(async () => ticketFor('custom/key.png'));
+		const client = new Uplifty({ getTicket });
+		const result = await client.upload(makeFile());
+
+		expect(getTicket).toHaveBeenCalledOnce();
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(result.key).toBe('custom/key.png');
+	});
+
+	it('applies auth headers from a function on every ticket request', async () => {
+		const headers = vi.fn(() => ({ Authorization: 'Bearer fresh' }));
+		const client = new Uplifty({ getTicket: '/api/ticket', headers });
+		await client.upload(makeFile());
+		await client.upload(makeFile());
+
+		expect(headers).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ Authorization: 'Bearer fresh' });
+	});
+
+	it('reports progress and always finishes at 100', async () => {
+		const onProgress = vi.fn();
+		await new Uplifty({ getTicket: '/api/ticket' }).upload(makeFile('a.png', 1000), { onProgress });
+
+		expect(onProgress.mock.calls[0][0]).toEqual({ loaded: 500, total: 1000, percent: 50 });
+		expect(onProgress.mock.lastCall?.[0]).toEqual({ loaded: 1000, total: 1000, percent: 100 });
+	});
+
+	it('exposes the ETag when the provider returns one', async () => {
+		FakeXHR.scenarios = [{ status: 200, etag: 'abc123' }];
+		const result = await new Uplifty({ getTicket: '/api/ticket' }).upload(makeFile());
+		expect(result.etag).toBe('abc123');
+	});
+
+	it('guesses a content type when the browser reports none', async () => {
+		const client = new Uplifty({ getTicket: '/api/ticket' });
+		await client.upload(new File([new Uint8Array(10)], 'archive.zip', { type: '' }));
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1].body)).contentType).toBe('application/zip');
+	});
+});
+
+describe('failure handling', () => {
+	it('retries a 500 and then succeeds', async () => {
+		FakeXHR.scenarios = [{ status: 500 }, { status: 200 }];
+		const client = new Uplifty({ getTicket: '/api/ticket', retryDelay: 1 });
+
+		await expect(client.upload(makeFile())).resolves.toBeDefined();
+		expect(FakeXHR.sent).toHaveLength(2);
+	});
+
+	it('retries a network error', async () => {
+		FakeXHR.scenarios = [{ fail: 'error' }, { status: 200 }];
+		const client = new Uplifty({ getTicket: '/api/ticket', retryDelay: 1 });
+
+		await expect(client.upload(makeFile())).resolves.toBeDefined();
+		expect(FakeXHR.sent).toHaveLength(2);
+	});
+
+	it('does not retry a 403, because the signature will not improve', async () => {
+		FakeXHR.scenarios = [{ status: 403 }, { status: 200 }];
+		const client = new Uplifty({ getTicket: '/api/ticket', retryDelay: 1 });
+
+		await expect(client.upload(makeFile())).rejects.toMatchObject({ code: 'upload', status: 403 });
+		expect(FakeXHR.sent).toHaveLength(1);
+	});
+
+	it('gives up after the configured number of retries', async () => {
+		FakeXHR.scenarios = [{ status: 500 }, { status: 500 }, { status: 500 }];
+		const client = new Uplifty({ getTicket: '/api/ticket', retries: 2, retryDelay: 1 });
+
+		await expect(client.upload(makeFile())).rejects.toMatchObject({ status: 500 });
+		expect(FakeXHR.sent).toHaveLength(3);
+	});
+
+	it('reports a failing ticket endpoint as a ticket error, not an upload error', async () => {
+		fetchMock.mockResolvedValueOnce({
+			ok: false,
+			status: 401,
+			statusText: 'Unauthorized',
+			text: async () => 'nope',
+		} as unknown as Response);
+
+		await expect(new Uplifty({ getTicket: '/api/ticket' }).upload(makeFile())).rejects.toMatchObject({
+			code: 'ticket',
+			status: 401,
+		});
+		expect(FakeXHR.sent).toHaveLength(0);
+	});
+
+	it('rejects a malformed ticket instead of uploading nowhere', async () => {
+		fetchMock.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			json: async () => ({ key: 'x' }),
+		} as unknown as Response);
+
+		await expect(new Uplifty({ getTicket: '/api/ticket' }).upload(makeFile())).rejects.toMatchObject({
+			code: 'ticket',
+		});
+	});
+
+	it('reports an already-expired ticket clearly instead of letting storage return an opaque 403', async () => {
+		const expired = ticketFor('k', { expiresAt: Date.now() - 1 });
+		const client = new Uplifty({ getTicket: () => expired, retries: 0 });
+
+		await expect(client.upload(makeFile())).rejects.toMatchObject({ code: 'expired' });
+		expect(FakeXHR.sent).toHaveLength(0);
+	});
+
+	it('refetches the ticket when a retry follows an expiry', async () => {
+		let issued = 0;
+		const getTicket = vi.fn(() => {
+			issued++;
+			// The first ticket is already dead; the retry must not reuse it.
+			return ticketFor('k', { expiresAt: issued === 1 ? Date.now() - 1 : Date.now() + 900_000 });
+		});
+
+		await expect(new Uplifty({ getTicket, retryDelay: 1 }).upload(makeFile())).resolves.toBeDefined();
+		expect(getTicket).toHaveBeenCalledTimes(2);
+		expect(FakeXHR.sent).toHaveLength(1);
+	});
+});
