@@ -1,62 +1,107 @@
 {
 	"name": "uplifty",
-	"version": "1.0.0",
-	"description": "A simple and intuitive frontend file upload library for cloud storage services with support for AWS S3",
-	"main": "dist/index.js",
-	"types": "dist/index.d.ts",
+	"version": "2.0.0",
+	"description": "Direct-to-storage file uploads from the browser via presigned URLs. Zero dependencies, works with S3, Cloudflare R2, DigitalOcean Spaces, MinIO, Backblaze, Wasabi, Tigris and Supabase.",
 	"type": "module",
+	"sideEffects": false,
+	"main": "./dist/index.cjs",
+	"module": "./dist/index.js",
+	"types": "./dist/index.d.ts",
 	"exports": {
 		".": {
+			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js",
-			"types": "./dist/index.d.ts"
-		}
-	},
-	"publishConfig": {
-		"access": "public"
+			"require": "./dist/index.cjs"
+		},
+		"./server": {
+			"types": "./dist/server/index.d.ts",
+			"import": "./dist/server/index.js",
+			"require": "./dist/server/index.cjs"
+		},
+		"./react": {
+			"types": "./dist/react/index.d.ts",
+			"import": "./dist/react/index.js",
+			"require": "./dist/react/index.cjs"
+		},
+		"./package.json": "./package.json"
 	},
 	"files": [
 		"dist",
 		"README.md",
-		"LICENSE"
+		"LICENSE",
+		"CHANGELOG.md"
 	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	},
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/nitin-1926/UpLifty.git"
 	},
+	"homepage": "https://github.com/nitin-1926/UpLifty#readme",
+	"bugs": {
+		"url": "https://github.com/nitin-1926/UpLifty/issues"
+	},
 	"scripts": {
-		"build": "tsc",
-		"prepare": "npm run build",
-		"test": "jest",
+		"build": "tsup",
+		"dev": "tsup --watch",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"typecheck": "tsc --noEmit",
 		"lint": "eslint src --ext .ts",
-		"docs": "typedoc",
-		"publish:npm": "npm publish --registry=https://registry.npmjs.org/"
+		"format": "prettier --write \"src/**/*.ts\"",
+		"check": "npm run typecheck && npm run lint && npm run test",
+		"smoke": "bash scripts/smoke-test.sh",
+		"release": "bash scripts/release.sh",
+		"prepublishOnly": "npm run check && npm run build"
 	},
 	"keywords": [
 		"upload",
 		"file-upload",
+		"presigned-url",
+		"direct-upload",
 		"s3",
 		"aws",
-		"cloud-storage"
+		"r2",
+		"cloudflare",
+		"supabase",
+		"minio",
+		"backblaze",
+		"wasabi",
+		"digitalocean-spaces",
+		"cloud-storage",
+		"react",
+		"typescript",
+		"edge"
 	],
 	"author": "Nitin Gupta",
 	"license": "MIT",
-	"dependencies": {
-		"@aws-sdk/client-s3": "^3.758.0",
-		"@aws-sdk/lib-storage": "^3.758.0",
-		"@aws-sdk/s3-request-presigner": "^3.916.0"
+	"peerDependencies": {
+		"react": ">=17"
+	},
+	"peerDependenciesMeta": {
+		"react": {
+			"optional": true
+		}
 	},
 	"devDependencies": {
-		"@types/jest": "^29.5.11",
-		"@types/node": "^20.11.0",
-		"@typescript-eslint/eslint-plugin": "^7.15.0",
-		"@typescript-eslint/parser": "^7.15.0",
-		"eslint": "^8.57.0",
-		"jest": "^29.7.0",
-		"ts-jest": "^29.1.1",
-		"typedoc": "^0.25.7",
-		"typescript": "^5.3.3"
+		"@testing-library/react": "^16.3.2",
+		"@types/node": "^22.10.2",
+		"@types/react": "^19.0.2",
+		"@typescript-eslint/eslint-plugin": "^8.18.1",
+		"@typescript-eslint/parser": "^8.18.1",
+		"eslint": "^8.57.1",
+		"eslint-plugin-react-hooks": "^5.2.0",
+		"jsdom": "^25.0.1",
+		"prettier": "^3.4.2",
+		"react": "^19.0.0",
+		"react-dom": "^19.2.7",
+		"tsup": "^8.3.5",
+		"typescript": "^5.7.2",
+		"vitest": "^2.1.8"
 	},
 	"engines": {
-		"node": ">=14.0.0"
+		"node": ">=18.0.0"
 	}
 }
