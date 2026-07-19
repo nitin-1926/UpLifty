@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Uplifty — vanilla example</title>
+		<style>
+			body {
+				font-family: system-ui, sans-serif;
+				max-width: 34rem;
+				margin: 4rem auto;
+				padding: 0 1rem;
+			}
+			progress {
+				width: 100%;
+				height: 1.25rem;
+			}
+			.row {
+				display: flex;
+				gap: 0.5rem;
+				align-items: center;
+				margin: 1rem 0;
+			}
+			#error {
+				color: #b00020;
+			}
+			#result a {
+				word-break: break-all;
+			}
+		</style>
+	</head>
+	<body>
+		<h1>Uplifty</h1>
+		<p>Pick a file. It goes straight to storage — this page's server only signs the request.</p>
+
+		<div class="row">
+			<input type="file" id="file" />
+			<button id="cancel" hidden>Cancel</button>
+		</div>
+
+		<progress id="bar" value="0" max="100" hidden></progress>
+		<p id="error" role="alert"></p>
+		<p id="result"></p>
+
+		<script type="module">
+			// In a real app: import { Uplifty } from 'uplifty'
+			import { Uplifty } from 'https://esm.sh/uplifty@2';
+
+			const uplifty = new Uplifty({
+				getTicket: '/api/upload',
+				maxSize: 10 * 1024 * 1024, // mirrors the server, for instant feedback
+				allowedContentTypes: ['image/*', 'application/pdf'],
+			});
+
+			const [fileInput, cancelButton, bar, errorEl, resultEl] = ['file', 'cancel', 'bar', 'error', 'result'].map(
+				id => document.getElementById(id),
+			);
+
+			fileInput.addEventListener('change', async event => {
+				const file = event.target.files[0];
+				if (!file) return;
+
+				const controller = new AbortController();
+				Object.assign(errorEl, { textContent: '' });
+				Object.assign(resultEl, { textContent: '' });
+				bar.hidden = cancelButton.hidden = false;
+				bar.value = 0;
+				cancelButton.onclick = () => controller.abort();
+
+				try {
+					const result = await uplifty.upload(file, {
+						signal: controller.signal,
+						onProgress: ({ percent }) => (bar.value = percent),
+					});
+					resultEl.innerHTML = `Uploaded to <a href="${result.url}" target="_blank" rel="noreferrer">${result.key}</a>`;
+				} catch (error) {
+					errorEl.textContent = error.code === 'aborted' ? 'Cancelled.' : error.message;
+				} finally {
+					bar.hidden = cancelButton.hidden = true;
+					fileInput.value = '';
+				}
+			});
+		</script>
+	</body>
+</html>
