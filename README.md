@@ -239,3 +239,22 @@ A ticket is a capability: it authorises **one** upload, of **one** declared size
 | React Native               | ⚠️ untested   | —                        |
 
 The server half needs only `crypto.subtle` and `fetch`, both of which are standard in every runtime above.
+
+## Roadmap
+
+Google Cloud Storage, Azure Blob, Cloudflare Images, native Supabase, multipart uploads for very large files, and framework adapters beyond React are tracked as [open issues](https://github.com/nitin-1926/UpLifty/issues) with the research already done. Contributions welcome — start with [CONTRIBUTING.md](.github/CONTRIBUTING.md).
+
+## Contributing
+
+```bash
+git clone https://github.com/nitin-1926/UpLifty.git
+cd UpLifty && npm install
+npm run check   # typecheck + lint + tests
+npm run smoke   # build, pack, and verify the real tarball
+```
+
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for the full workflow and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations.
+
+## License
+
+[MIT](LICENSE) © Nitin Gupta
