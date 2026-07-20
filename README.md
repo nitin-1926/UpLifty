@@ -193,3 +193,49 @@ That is the whole integration. [Connecting a real S3 bucket](docs/aws-s3-setup.m
 | **Eight backends**       | One signer, [eight providers](docs/providers.md) — S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase. |
 | **Genuinely small**      | 3.9 kB gzipped in the browser, zero dependencies, tree-shakeable, ESM + CJS.                                  |
 | **Runs anywhere**        | WebCrypto only — Node, Bun, Deno, Workers, Edge. No `aws-sdk`, no Node built-ins.                             |
+
+## Providers
+
+Every backend is the same `S3` class with different configuration. Presets exist so you do not have to remember each vendor's endpoint format:
+
+```ts
+import { S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase } from 'uplifty/server';
+
+const r2 = R2({ accountId: '...', accessKeyId, secretAccessKey, bucket: 'uploads' });
+const supabase = Supabase({ projectRef: 'abcd', region: 'us-east-1', accessKeyId, secretAccessKey, bucket: 'avatars' });
+```
+
+Full configuration for each — including which credentials to generate and where — is in **[docs/providers.md](docs/providers.md)**.
+
+## Documentation
+
+| Guide                                              | What it covers                                                              |
+| -------------------------------------------------- | --------------------------------------------------------------------------- |
+| **[Getting started](docs/getting-started.md)**      | A complete working integration, from install to first uploaded file.        |
+| **[Connect an S3 bucket](docs/aws-s3-setup.md)**    | Bucket, IAM user, least-privilege policy, CORS, and verification. Start here. |
+| **[Providers](docs/providers.md)**                  | Setup for all eight backends, with the gotchas each one has.                 |
+| **[API reference](docs/api.md)**                    | Every option, method, type, and error code.                                 |
+| **[Architecture](docs/architecture.md)**            | Why it is built this way, and how the signing actually works.               |
+| **[Recipes](docs/recipes.md)**                      | Image galleries, drag-and-drop, private files, post-upload processing.       |
+| **[Troubleshooting](docs/troubleshooting.md)**      | Every error this library throws, and what actually causes it.               |
+| **[Security model](SECURITY.md)**                   | Threat model, what a ticket does and does not authorise, reporting a bug.   |
+| **[Migrating from 1.x](MIGRATION.md)**              | What changed and why, plus the credential rotation you must do.             |
+
+Runnable examples live in [`examples/`](examples/) — [vanilla JS](examples/vanilla), [Express](examples/express), and [Next.js](examples/nextjs).
+
+## Security model in one paragraph
+
+A ticket is a capability: it authorises **one** upload, of **one** declared size and content type, to **one** object key, for a **short** window. Your server decides all four before signing, which is where your real access control belongs. Client-side `maxSize` and `allowedContentTypes` are UX conveniences — anyone can bypass them. The server-side equivalents are the enforcement, because they are bound into the signature and checked by the storage provider itself. Full detail in [SECURITY.md](SECURITY.md).
+
+## Runtime support
+
+| Runtime                    | Browser entry | Server entry             |
+| -------------------------- | ------------- | ------------------------ |
+| Modern browsers            | ✅            | —                        |
+| Node 18+                   | —             | ✅                       |
+| Bun / Deno                 | —             | ✅                       |
+| Cloudflare Workers         | —             | ✅                       |
+| Vercel / Netlify Edge      | —             | ✅                       |
+| React Native               | ⚠️ untested   | —                        |
+
+The server half needs only `crypto.subtle` and `fetch`, both of which are standard in every runtime above.
