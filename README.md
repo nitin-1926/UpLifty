@@ -90,3 +90,106 @@ flowchart TB
 `uplifty` and `uplifty/server` never import each other. They communicate only through the `UploadTicket` JSON contract. CI greps the built browser bundle for signing code and fails the build if any appears — so the credential leak that this architecture prevents cannot be reintroduced by an accidental import.
 
 > **Upgrading from 1.x?** Version 1.0.0 accepted your AWS keys in browser code, which exposed them to every visitor. See [MIGRATION.md](MIGRATION.md) — **rotate those credentials first.**
+
+## Install
+
+```bash
+npm install uplifty
+```
+
+Zero runtime dependencies. Works in Node 18+, Bun, Deno, Cloudflare Workers, Vercel Edge, and every modern browser. React is an optional peer dependency, needed only for `uplifty/react`.
+
+## Quick start
+
+### 1. Mint tickets on your server
+
+```ts
+// app/api/upload/route.ts  (Next.js App Router)
+import { S3 } from 'uplifty/server';
+
+const storage = new S3({
+	accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+	secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+	region: 'us-east-1',
+	bucket: 'my-app-uploads',
+	maxSize: 10 * 1024 * 1024,
+	allowedContentTypes: ['image/*', 'application/pdf'],
+});
+
+export async function POST(request: Request) {
+	const session = await auth(); // ← your auth. This is the real access control.
+	if (!session) return new Response('Unauthorized', { status: 401 });
+
+	const { fileName, contentType, size } = await request.json();
+
+	const ticket = await storage.createUploadTicket({
+		fileName,
+		contentType,
+		size,
+		// Scopes the key to this user. Note it REPLACES any instance-level
+		// `prefix` rather than nesting inside it.
+		prefix: `users/${session.userId}/`,
+	});
+
+	return Response.json(ticket);
+}
+```
+
+### 2. Upload from the browser
+
+```ts
+import { Uplifty } from 'uplifty';
+
+const uplifty = new Uplifty({ getTicket: '/api/upload' });
+
+const result = await uplifty.upload(file, {
+	onProgress: ({ percent }) => setProgress(percent),
+});
+
+console.log(result.key, result.url);
+```
+
+### 3. Or use the React hook
+
+```tsx
+import { useUpload } from 'uplifty/react';
+
+export function UploadButton() {
+	const { upload, progress, isUploading, error, abort } = useUpload({
+		getTicket: '/api/upload',
+	});
+
+	return (
+		<>
+			<input
+				type="file"
+				disabled={isUploading}
+				onChange={e => e.target.files?.[0] && upload(e.target.files[0])}
+			/>
+			{isUploading && (
+				<>
+					<progress value={progress} max={100} />
+					<button onClick={abort}>Cancel</button>
+				</>
+			)}
+			{error && <p role="alert">{error.message}</p>}
+		</>
+	);
+}
+```
+
+That is the whole integration. [Connecting a real S3 bucket](docs/aws-s3-setup.md) — the IAM policy and CORS rule — takes about five minutes.
+
+## What you get
+
+|                          |                                                                                                            |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| **Never proxies bytes**  | Files go browser → storage. Your server handles a few hundred bytes of JSON per upload.                      |
+| **Credentials stay put** | Secret keys exist only in `uplifty/server`, which is unreachable from the browser entry point.               |
+| **Real enforcement**     | `content-type` and `content-length` are bound into the signature — the provider rejects mismatches, not you. |
+| **Progress and cancel**  | Byte-accurate progress via XHR, `AbortSignal` cancellation, per-file and aggregate.                          |
+| **Retries**              | Exponential backoff on transient failures, with automatic ticket refresh when one expires mid-retry.         |
+| **Concurrency**          | `uploadAll` runs a bounded worker pool and stops dispatching on the first failure.                           |
+| **Eight backends**       | One signer, [eight providers](docs/providers.md) — S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase. |
+| **Genuinely small**      | 3.9 kB gzipped in the browser, zero dependencies, tree-shakeable, ESM + CJS.                                  |
+| **Runs anywhere**        | WebCrypto only — Node, Bun, Deno, Workers, Edge. No `aws-sdk`, no Node built-ins.                             |
