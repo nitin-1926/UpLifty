@@ -223,3 +223,46 @@ export function AvatarUpload({ onDone }: { onDone: (key: string) => void }) {
 ```
 
 The options object is read fresh on every call, so passing an inline literal is fine — there is nothing to memoize and no stale-closure trap. In-flight uploads are aborted automatically when the component unmounts.
+
+## Step 4 — Persist the key
+
+Uplifty stores the file; recording that fact is your application's job.
+
+```ts
+const result = await uplifty.upload(file);
+
+await fetch('/api/photos', {
+	method: 'POST',
+	headers: { 'Content-Type': 'application/json' },
+	body: JSON.stringify({
+		key: result.key, // ← the durable handle. Store this.
+		fileName: result.fileName,
+		size: result.size,
+		contentType: result.contentType,
+	}),
+});
+```
+
+Store `result.key`, not `result.url`. The key is stable; URLs are derived from it and will change the day you put a CDN in front of the bucket.
+
+> **Worth knowing:** a client can mint a ticket and then never upload, or upload and never tell you. If an orphaned object matters to you, either upload to a `tmp/` prefix with a one-day lifecycle rule and promote on confirmation, or reconcile against S3 event notifications. See [recipes](recipes.md#confirming-uploads-server-side).
+
+## Uploading several files
+
+```ts
+const results = await uplifty.uploadAll(files, {
+	concurrency: 3,
+	onProgress: ({ percent }) => setOverall(percent), // byte-weighted across all files
+	onFileProgress: (index, file, { percent }) => setPerFile(index, percent),
+	onFileComplete: (index, result) => appendToGallery(result),
+});
+```
+
+Aggregate progress is weighted by byte count, so a 40 MB video does not advance the bar at the same rate as a 40 kB thumbnail. On the first failure the pool stops dispatching new uploads and the call rejects; files that already finished were reported through `onFileComplete` first, so you can clean up.
+
+## Where to go next
+
+- **[Connect an S3 bucket](aws-s3-setup.md)** — the AWS side, step by step
+- **[Providers](providers.md)** — R2, Supabase, MinIO, and the rest
+- **[Recipes](recipes.md)** — drag-and-drop, private files, image pipelines
+- **[Troubleshooting](troubleshooting.md)** — when the first upload 403s
