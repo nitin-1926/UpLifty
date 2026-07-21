@@ -124,3 +124,102 @@ app.post('/api/upload', async c => {
 ```
 
 The signer uses WebCrypto and nothing else, so it runs unmodified on Workers, Deno Deploy, and Vercel Edge.
+
+## Step 2 — Upload from the browser
+
+```ts
+import { Uplifty, isUpliftyError } from 'uplifty';
+
+const uplifty = new Uplifty({
+	getTicket: '/api/upload',
+	maxSize: 10 * 1024 * 1024, // UX convenience — the server is the real limit
+	allowedContentTypes: ['image/*'],
+	retries: 2,
+	concurrency: 3,
+});
+
+const input = document.querySelector('input[type=file]');
+
+input.addEventListener('change', async () => {
+	const file = input.files[0];
+	if (!file) return;
+
+	try {
+		const result = await uplifty.upload(file, {
+			onProgress: ({ percent }) => {
+				document.querySelector('progress').value = percent;
+			},
+		});
+		console.log('stored at', result.key);
+	} catch (error) {
+		if (isUpliftyError(error) && error.code === 'aborted') return;
+		console.error(error);
+	}
+});
+```
+
+### Sending auth with the ticket request
+
+`getTicket` requests are same-origin `fetch` calls, so cookies ride along automatically. For bearer tokens, use a function so a short-lived token is read fresh each time rather than captured once:
+
+```ts
+const uplifty = new Uplifty({
+	getTicket: '/api/upload',
+	headers: async () => ({ Authorization: `Bearer ${await getAccessToken()}` }),
+});
+```
+
+### Not using a REST endpoint?
+
+`getTicket` also accepts a function, which suits tRPC, server actions, or GraphQL:
+
+```ts
+const uplifty = new Uplifty({
+	getTicket: request => trpc.uploads.createTicket.mutate(request),
+});
+```
+
+## Step 3 — React
+
+```tsx
+import { useUpload } from 'uplifty/react';
+
+export function AvatarUpload({ onDone }: { onDone: (key: string) => void }) {
+	const { upload, progress, isUploading, error, abort, reset } = useUpload({
+		getTicket: '/api/upload',
+		allowedContentTypes: ['image/png', 'image/jpeg'],
+	});
+
+	return (
+		<div>
+			<input
+				type="file"
+				accept="image/png,image/jpeg"
+				disabled={isUploading}
+				onChange={async e => {
+					const file = e.target.files?.[0];
+					if (!file) return;
+					const result = await upload(file);
+					onDone(result.key);
+				}}
+			/>
+
+			{isUploading && (
+				<>
+					<progress value={progress} max={100} />
+					<span>{progress}%</span>
+					<button onClick={abort}>Cancel</button>
+				</>
+			)}
+
+			{error && (
+				<p role="alert">
+					{error.message} <button onClick={reset}>Dismiss</button>
+				</p>
+			)}
+		</div>
+	);
+}
+```
+
+The options object is read fresh on every call, so passing an inline literal is fine — there is nothing to memoize and no stale-closure trap. In-flight uploads are aborted automatically when the component unmounts.
