@@ -119,3 +119,144 @@ Note the `/*` on the resource ARN: it grants access to **objects inside** the bu
 You get an **Access key ID** and a **Secret access key**. The secret is shown exactly once. Copy it now.
 
 > **If your app already runs on AWS** (EC2, ECS, Lambda, App Runner), prefer an IAM **role** over a user. Uplifty accepts `sessionToken` for temporary role credentials, so you can feed it whatever the SDK's credential provider resolves and never store a long-lived secret at all. See [Using IAM roles](#using-iam-roles-instead-of-access-keys) below.
+
+## Step 4 — Wire it up
+
+Put the credentials in environment variables. Never in source, never in anything prefixed `NEXT_PUBLIC_`, `VITE_`, or `REACT_APP_` — those are compiled into the browser bundle, which is precisely the failure this library exists to prevent.
+
+```bash
+# .env.local  — and make sure .env* is in .gitignore
+AWS_ACCESS_KEY_ID=AKIA...
+AWS_SECRET_ACCESS_KEY=wJalrXUt...
+AWS_REGION=us-east-1
+S3_BUCKET=acme-prod-uploads-8f21
+```
+
+```ts
+// app/api/upload/route.ts
+import { S3 } from 'uplifty/server';
+
+const storage = new S3({
+	accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+	secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+	region: process.env.AWS_REGION!,
+	bucket: process.env.S3_BUCKET!,
+
+	maxSize: 10 * 1024 * 1024,
+	// `image/*` also admits image/svg+xml, which can carry script. On a
+	// publicly readable bucket, enumerate raster types instead.
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
+	expiresIn: 900,
+});
+
+export async function POST(request: Request) {
+	const session = await auth();
+	if (!session) return new Response('Unauthorized', { status: 401 });
+
+	const { fileName, contentType, size } = await request.json();
+
+	const ticket = await storage.createUploadTicket({
+		fileName,
+		contentType,
+		size,
+		// Namespacing by user turns "can this user upload?" into a key-layout
+		// question, and makes per-user cleanup a prefix delete.
+		prefix: `users/${session.userId}/`,
+	});
+
+	return Response.json(ticket);
+}
+```
+
+```ts
+// anywhere in the browser
+import { Uplifty } from 'uplifty';
+
+const uplifty = new Uplifty({ getTicket: '/api/upload' });
+const result = await uplifty.upload(file, {
+	onProgress: ({ percent }) => console.log(`${percent}%`),
+});
+// result.key   → "users/42/a1b2c3d4-photo.png"
+// result.url   → the object URL
+// result.etag  → S3's content hash
+```
+
+Store `result.key` in your database. It is the durable handle; URLs are derived from it and may change if you move to a CDN later.
+
+---
+
+## Verify it works
+
+Before wiring up UI, confirm the credentials and CORS are right with a five-line script:
+
+```ts
+// scripts/verify-s3.ts  —  run with: npx tsx scripts/verify-s3.ts
+import { S3 } from 'uplifty/server';
+
+const storage = new S3({
+	accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+	secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+	region: process.env.AWS_REGION!,
+	bucket: process.env.S3_BUCKET!,
+});
+
+const body = 'hello from uplifty';
+const ticket = await storage.createUploadTicket({
+	fileName: 'verify.txt',
+	contentType: 'text/plain',
+	size: body.length,
+});
+
+const response = await fetch(ticket.url, {
+	method: 'PUT',
+	headers: { ...ticket.headers, 'content-length': String(body.length) },
+	body,
+});
+
+console.log(response.ok ? `✅ uploaded ${ticket.key}` : `❌ ${response.status}`);
+if (!response.ok) console.log(await response.text());
+
+await storage.deleteObject(ticket.key);
+```
+
+A `403` here means the IAM policy is wrong (the request reached S3 and was refused). A network error from the *browser* but success from this script means CORS is wrong — this script is not subject to CORS, which is exactly what makes it a useful bisection.
+
+---
+
+## Making files publicly readable
+
+Two options, and the second is better.
+
+**Option A — a public bucket policy.** Fine for genuinely public assets. Requires unchecking "Block all public access", then:
+
+```json
+{
+	"Version": "2012-10-17",
+	"Statement": [
+		{
+			"Effect": "Allow",
+			"Principal": "*",
+			"Action": "s3:GetObject",
+			"Resource": "arn:aws:s3:::acme-prod-uploads-8f21/public/*"
+		}
+	]
+}
+```
+
+Note the `public/*` prefix — publish one prefix, not the whole bucket, so a mis-scoped key cannot accidentally expose private files.
+
+**Option B — CloudFront in front of a private bucket.** Keeps every public-access block on, serves from edge locations, and lets you swap the origin later without changing a single stored URL. Point `publicUrl` at the distribution:
+
+```ts
+const storage = new S3({
+	/* … */
+	publicUrl: 'https://cdn.your-app.com',
+});
+// result.url → https://cdn.your-app.com/users/42/a1b2c3d4-photo.png
+```
+
+**For private files, do neither.** Keep the bucket closed and mint short-lived read URLs on demand:
+
+```ts
+const url = await storage.createDownloadUrl(key, 300); // valid 5 minutes
+```
