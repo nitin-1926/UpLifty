@@ -169,3 +169,106 @@ const storage = Backblaze({
 **CORS:** configured per bucket under **Bucket Settings** → **CORS Rules**.
 
 ---
+
+## Wasabi
+
+Flat pricing, no egress or request fees.
+
+```ts
+import { Wasabi } from 'uplifty/server';
+
+const storage = Wasabi({
+	accessKeyId: process.env.WASABI_KEY!,
+	secretAccessKey: process.env.WASABI_SECRET!,
+	region: 'us-east-1',
+	bucket: 'my-bucket',
+});
+```
+
+**Credentials:** Wasabi console → **Access Keys** → **Create New Access Key**.
+
+**Note:** Wasabi bills a 90-day minimum retention per object. Workflows that upload and delete frequently will be charged for storage you are no longer using.
+
+---
+
+## Tigris (Fly.io)
+
+Globally distributed object storage with automatic edge caching.
+
+```ts
+import { Tigris } from 'uplifty/server';
+
+const storage = Tigris({
+	accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+	secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+	bucket: 'my-bucket',
+});
+```
+
+**Credentials:** `fly storage create` provisions a bucket and sets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `BUCKET_NAME` as secrets on your Fly app.
+
+**Note:** region is always `auto`; the preset sets it.
+
+---
+
+## Supabase Storage
+
+Uses Supabase's S3-compatible endpoint, so it works with the same signer as everything else.
+
+```ts
+import { Supabase } from 'uplifty/server';
+
+const storage = Supabase({
+	projectRef: 'abcdefghijklmnop', // the subdomain of your Supabase URL
+	region: 'us-east-1', // your project's region
+	accessKeyId: process.env.SUPABASE_S3_ACCESS_KEY_ID!,
+	secretAccessKey: process.env.SUPABASE_S3_SECRET_ACCESS_KEY!,
+	bucket: 'avatars',
+});
+```
+
+**Credentials:** Project Settings → **Storage** → **S3 access keys** → **New access key**.
+
+> ⚠️ These are **not** your `anon` key and **not** your `service_role` JWT. Supabase's S3 access keys are a separate credential pair, created specifically for the S3 endpoint. Passing a JWT here produces a signature error that does not explain itself.
+
+**Notes**
+
+- `projectRef` is the subdomain: for `https://abcdefghijklmnop.supabase.co`, it is `abcdefghijklmnop`.
+- `region` must match the project's region, visible in Project Settings → General.
+- `publicUrl` defaults to the public object URL for the bucket. That only resolves if the bucket is marked public; for private buckets use `createDownloadUrl()` instead.
+- Row Level Security policies on `storage.objects` do **not** apply to the S3 endpoint — it authenticates with the access key, not a user JWT. Your ticket endpoint is where per-user authorisation happens. This is the most important difference from the `supabase-js` storage client, and getting it wrong means every authenticated user can request a ticket for any path. Namespace by user with `prefix`.
+
+---
+
+## Anything else S3-compatible
+
+If a provider speaks the S3 API, use the `S3` class directly:
+
+```ts
+import { S3 } from 'uplifty/server';
+
+const storage = new S3({
+	accessKeyId: '…',
+	secretAccessKey: '…',
+	region: 'us-east-1',
+	bucket: 'uploads',
+	endpoint: 'https://s3.example.com',
+	forcePathStyle: true, // most non-AWS providers need this
+});
+```
+
+`endpoint` preserves any path component, so endpoints served under a sub-path work. If a provider works with the AWS SDK's `forcePathStyle` option, it works here.
+
+## Choosing between them
+
+- **Files served back to users often** → R2 or Wasabi (no egress fees)
+- **Already on AWS** → S3, with an IAM role rather than an access key
+- **Already on Supabase** → Supabase Storage, one fewer vendor
+- **Cheapest cold storage** → Backblaze B2
+- **Local development and CI** → MinIO in a container
+- **Fly.io app** → Tigris
+
+## Next
+
+- [API reference](api.md) — every option in detail
+- [Troubleshooting](troubleshooting.md) — provider-specific failure modes
