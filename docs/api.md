@@ -154,3 +154,132 @@ const url = await storage.createDownloadUrl('uploads/photo.jpg', 300);
 ### `deleteObject(key) → Promise<void>`
 
 Deletes an object. Unlike the other methods this performs a network request, since deletion has no browser half. A missing object is not an error.
+
+## Provider presets
+
+Each returns a plain `S3` instance. See [providers.md](providers.md) for credentials and CORS.
+
+```ts
+R2({ accountId, accessKeyId, secretAccessKey, bucket });
+Spaces({ region, accessKeyId, secretAccessKey, bucket });
+MinIO({ endpoint, accessKeyId, secretAccessKey, bucket });
+Backblaze({ region, accessKeyId, secretAccessKey, bucket });
+Wasabi({ region, accessKeyId, secretAccessKey, bucket });
+Tigris({ accessKeyId, secretAccessKey, bucket });
+Supabase({ projectRef, region, accessKeyId, secretAccessKey, bucket });
+```
+
+Every preset also accepts the shared `S3` options — `prefix`, `maxSize`, `allowedContentTypes`, `expiresIn`, `publicUrl`, `sessionToken`.
+
+---
+
+# `uplifty/react`
+
+## `useUpload(options) → UseUploadResult`
+
+Wraps the client in React state. `options` takes the same shape as `new Uplifty(options)` and is read fresh on every call, so an inline object literal is fine — there is nothing to memoize.
+
+```tsx
+const { upload, uploadAll, abort, reset, progress, progressEvent, isUploading, error, results } = useUpload({
+	getTicket: '/api/upload',
+});
+```
+
+| Returned        | Type                                                | Description                                            |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------ |
+| `upload`        | `(file, options?) => Promise<UploadResult>`         | Uploads one file.                                      |
+| `uploadAll`     | `(files, options?) => Promise<UploadResult[]>`      | Uploads many with the configured concurrency.          |
+| `abort`         | `() => void`                                        | Cancels whatever is in flight. Safe to call when idle. |
+| `reset`         | `() => void`                                        | Clears progress, error and results without cancelling. |
+| `progress`      | `number`                                            | Aggregate progress, 0–100.                             |
+| `progressEvent` | `ProgressEvent \| null`                             | Detailed byte counts, `null` before the first tick.    |
+| `isUploading`   | `boolean`                                           |                                                        |
+| `error`         | `UpliftyError \| null`                              |                                                        |
+| `results`       | `UploadResult[]`                                    | Results of the most recent successful call.            |
+
+Starting a new upload aborts any previous one. In-flight uploads are aborted on unmount.
+
+---
+
+# Types
+
+```ts
+interface UploadTicket {
+	method: 'PUT'; // a union, so adding multipart POST later is not breaking
+	url: string;
+	headers?: Record<string, string>;
+	key: string;
+	publicUrl?: string;
+	expiresAt: number; // epoch ms
+}
+
+interface UploadResult {
+	key: string; // ← store this
+	url?: string;
+	fileName: string;
+	size: number;
+	contentType: string;
+	etag?: string; // requires ExposeHeaders: ["ETag"] in CORS
+}
+
+interface ProgressEvent {
+	loaded: number;
+	total: number;
+	percent: number; // 0–100
+}
+
+interface TicketRequest {
+	fileName: string;
+	contentType: string;
+	size: number;
+	metadata?: Record<string, string>;
+}
+```
+
+`UploadTicket` is transport-neutral by design — no provider name, no region, no bucket. That is what lets you swap storage without touching client code. See [architecture.md](architecture.md#the-uploadticket-contract).
+
+---
+
+# Errors
+
+Everything this library throws is an `UpliftyError` with a stable machine-readable `code`.
+
+```ts
+import { isUpliftyError } from 'uplifty';
+
+try {
+	await uplifty.upload(file);
+} catch (error) {
+	if (!isUpliftyError(error)) throw error;
+
+	switch (error.code) {
+		case 'aborted':
+			break; // user cancelled — usually nothing to do
+		case 'validation':
+			toast(error.message); // too big, wrong type
+			break;
+		case 'expired':
+			toast('That took too long. Try again.');
+			break;
+		case 'ticket':
+			toast('Could not start the upload.'); // your endpoint failed
+			break;
+		case 'upload':
+			toast('The storage provider rejected the upload.');
+			break;
+		case 'config':
+			throw error; // a bug in your setup — do not swallow it
+	}
+}
+```
+
+## Error codes
+
+| Code         | Thrown when                                                       | Retryable |
+| ------------ | ----------------------------------------------------------------- | --------- |
+| `aborted`    | An `AbortSignal` fired, or the component unmounted.               | no        |
+| `validation` | A file broke `maxSize` or `allowedContentTypes`, or a bad key.    | no        |
+| `ticket`     | Your ticket endpoint was unreachable, errored, or returned junk.  | yes, unless it answered 2xx with a malformed body |
+| `upload`     | The storage provider rejected the bytes, or the network failed.   | sometimes |
+| `expired`    | The ticket expired before the upload started.                     | yes       |
+| `config`     | Uplifty was constructed with missing or invalid options.          | no        |
