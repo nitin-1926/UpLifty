@@ -260,3 +260,69 @@ const storage = new S3({
 ```ts
 const url = await storage.createDownloadUrl(key, 300); // valid 5 minutes
 ```
+
+## Using IAM roles instead of access keys
+
+If your server already runs on AWS, long-lived keys are avoidable. Resolve temporary credentials however your platform provides them and pass all three values:
+
+```ts
+import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
+import { S3 } from 'uplifty/server';
+
+const credentials = await fromNodeProviderChain()();
+
+const storage = new S3({
+	accessKeyId: credentials.accessKeyId,
+	secretAccessKey: credentials.secretAccessKey,
+	sessionToken: credentials.sessionToken, // ← required for temporary credentials
+	region: 'us-east-1',
+	bucket: 'acme-prod-uploads-8f21',
+});
+```
+
+Temporary credentials expire, typically within the hour. Construct the `S3` instance per request, or refresh it on a timer — a module-level instance built once at boot will start returning 403s when the session token lapses.
+
+## Cost and lifecycle
+
+Direct upload means you pay S3 for storage and requests, and nothing for bandwidth into S3 (ingress is free). Two settings worth applying on day one:
+
+**Expire incomplete leftovers and old files** — Console → bucket → **Management** → **Lifecycle rules**:
+
+```json
+{
+	"Rules": [
+		{
+			"ID": "expire-temp-uploads",
+			"Status": "Enabled",
+			"Filter": { "Prefix": "tmp/" },
+			"Expiration": { "Days": 1 }
+		}
+	]
+}
+```
+
+Uploading to `tmp/` first and copying to a permanent prefix once your server has validated the file means abandoned uploads clean themselves up.
+
+**Enable versioning** if overwrites would be destructive. Uplifty generates collision-free keys by default, so accidental overwrites are unlikely — but explicit `key` values are your responsibility.
+
+---
+
+## Common failures
+
+| Symptom                                                        | Cause                                                                                                   |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Network error in the browser, works from a script               | CORS rule missing, or your origin is not in `AllowedOrigins`                                             |
+| `403 SignatureDoesNotMatch`                                     | The client changed something after signing — usually a `content-type` differing from the declared one    |
+| `403 AccessDenied`                                              | IAM policy lacks `s3:PutObject`, or the resource ARN is missing its `/*`                                 |
+| `400` mentioning a header                                       | `metadata` keys are not in the CORS `AllowedHeaders` as `x-amz-meta-<key>`                               |
+| Upload succeeds, `result.etag` is `undefined`                   | `ExposeHeaders: ["ETag"]` missing from the CORS rule                                                     |
+| `403` only for uploads that took a while                        | Ticket expired mid-upload — raise `expiresIn` for large files                                            |
+| Everything 403s after roughly an hour                           | Temporary role credentials expired; construct `S3` per request                                           |
+
+More in [troubleshooting.md](troubleshooting.md).
+
+## Next
+
+- [Providers](providers.md) — the same setup for R2, Supabase, MinIO and the rest
+- [API reference](api.md) — every option on `S3` and `Uplifty`
+- [Recipes](recipes.md) — multi-file, drag-and-drop, private files, post-processing
