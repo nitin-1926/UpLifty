@@ -1,0 +1,93 @@
+name: Bug report
+description: Something behaves differently from what the docs describe
+labels: ['type: bug', 'status: needs triage']
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Thanks for the report.
+
+              > [!CAUTION]
+              > **Never paste credentials, presigned URLs or real bucket names here.** A presigned URL is a working credential until it expires. Redact them as `https://BUCKET.s3.REGION.amazonaws.com/…`.
+              >
+              > For a security vulnerability, use [private reporting](https://github.com/nitin-1926/UpLifty/security/advisories/new) instead of this form.
+
+    - type: input
+      id: version
+      attributes:
+          label: Uplifty version
+          placeholder: 2.0.0
+      validations:
+          required: true
+
+    - type: dropdown
+      id: entrypoint
+      attributes:
+          label: Which entry point?
+          options:
+              - uplifty (browser client)
+              - uplifty/server
+              - uplifty/react
+              - More than one, or not sure
+      validations:
+          required: true
+
+    - type: dropdown
+      id: provider
+      attributes:
+          label: Storage provider
+          options:
+              - AWS S3
+              - Cloudflare R2
+              - DigitalOcean Spaces
+              - MinIO or self-hosted
+              - Backblaze B2
+              - Wasabi
+              - Tigris
+              - Supabase Storage
+              - Other
+      validations:
+          required: true
+
+    - type: input
+      id: runtime
+      attributes:
+          label: Runtime
+          description: Node version, browser, or edge platform.
+          placeholder: Node 20.11 / Chrome 131 / Cloudflare Workers
+      validations:
+          required: true
+
+    - type: textarea
+      id: expected
+      attributes:
+          label: What did you expect to happen?
+      validations:
+          required: true
+
+    - type: textarea
+      id: actual
+      attributes:
+          label: What actually happened?
+          description: Include the full error, with `error.code` and `error.status` if it was an UpliftyError.
+      validations:
+          required: true
+
+    - type: textarea
+      id: repro
+      attributes:
+          label: Minimal reproduction
+          description: The smallest code that shows the problem. Redact credentials.
+          render: ts
+      validations:
+          required: true
+
+    - type: checkboxes
+      id: cors
+      attributes:
+          label: Before you file
+          description: A network error with no HTTP status is almost always CORS.
+          options:
+              - label: I have checked the [CORS setup](https://github.com/nitin-1926/UpLifty#configure-your-bucket-for-direct-uploads) if this is an upload failure
+              - label: I have confirmed no credentials appear anywhere in this report
+                required: true
