@@ -283,3 +283,23 @@ try {
 | `upload`     | The storage provider rejected the bytes, or the network failed.   | sometimes |
 | `expired`    | The ticket expired before the upload started.                     | yes       |
 | `config`     | Uplifty was constructed with missing or invalid options.          | no        |
+
+## Properties
+
+| Property   | Type                | Description                                             |
+| ---------- | ------------------- | ------------------------------------------------------- |
+| `code`     | `UpliftyErrorCode`  | Stable across versions — switch on this, not `message`.  |
+| `message`  | `string`            | Human-readable. Wording may change; do not parse it.     |
+| `status`   | `number?`           | HTTP status, when there was one.                         |
+| `response` | `string?`           | First 500 characters of the provider's response body.    |
+| `cause`    | `unknown?`          | The underlying error, when there was one.                |
+
+`isUpliftyError` checks `error.name` rather than class identity, so it works across duplicated bundled copies of the package. It still requires a real `Error` from the same realm, so it returns `false` for an error crossing an iframe or `vm` boundary.
+
+---
+
+## See also
+
+- [Recipes](recipes.md) — worked examples
+- [Troubleshooting](troubleshooting.md) — what each error actually means in practice
+- [Architecture](architecture.md) — why the API is shaped this way
