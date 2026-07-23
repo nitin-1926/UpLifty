@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+    - name: Security vulnerability
+      url: https://github.com/nitin-1926/UpLifty/security/advisories/new
+      about: Report privately. Please do not open a public issue.
+    - name: Question or usage help
+      url: https://github.com/nitin-1926/UpLifty/discussions
+      about: Ask in Discussions rather than the issue tracker.
+    - name: Upgrading from 1.x
+      url: https://github.com/nitin-1926/UpLifty/blob/main/MIGRATION.md
+      about: 2.0 shares no API with 1.x. Start here.
