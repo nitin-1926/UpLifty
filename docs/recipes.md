@@ -1,0 +1,200 @@
+# Recipes
+
+Worked patterns for things people actually build.
+
+## Contents
+
+- [Drag and drop](#drag-and-drop)
+- [Image gallery with previews](#image-gallery-with-previews)
+- [Private files](#private-files)
+- [Confirming uploads server-side](#confirming-uploads-server-side)
+- [Post-upload processing](#post-upload-processing)
+- [Per-user quotas](#per-user-quotas)
+- [Replacing an existing file](#replacing-an-existing-file)
+- [Resumable-ish uploads for large files](#resumable-ish-uploads-for-large-files)
+- [Testing against MinIO](#testing-against-minio)
+- [Sharing one config across projects](#sharing-one-config-across-projects)
+
+---
+
+## Drag and drop
+
+No extra library needed — the browser already does this.
+
+```tsx
+import { useState } from 'react';
+import { useUpload } from 'uplifty/react';
+
+export function Dropzone() {
+	const [isOver, setIsOver] = useState(false);
+	const { uploadAll, progress, isUploading, results } = useUpload({
+		getTicket: '/api/upload',
+		concurrency: 3,
+	});
+
+	return (
+		<div
+			onDragOver={e => {
+				e.preventDefault();
+				setIsOver(true);
+			}}
+			onDragLeave={() => setIsOver(false)}
+			onDrop={e => {
+				e.preventDefault();
+				setIsOver(false);
+				const files = Array.from(e.dataTransfer.files);
+				if (files.length) void uploadAll(files);
+			}}
+			style={{
+				border: `2px dashed ${isOver ? '#4a90d9' : '#ccc'}`,
+				padding: '3rem',
+				textAlign: 'center',
+			}}
+		>
+			{isUploading ? `Uploading… ${progress}%` : 'Drop files here'}
+			<ul>
+				{results.map(r => (
+					<li key={r.key}>{r.fileName}</li>
+				))}
+			</ul>
+		</div>
+	);
+}
+```
+
+`e.preventDefault()` on `onDragOver` is what makes the element a valid drop target. Without it the browser navigates to the file instead.
+
+## Image gallery with previews
+
+Show a local preview immediately, swap to the stored URL when the upload lands.
+
+```tsx
+import { useState } from 'react';
+import { useUpload } from 'uplifty/react';
+
+type Item = { id: string; preview: string; key?: string; percent: number };
+
+export function Gallery() {
+	const [items, setItems] = useState<Item[]>([]);
+	const { uploadAll } = useUpload({
+		getTicket: '/api/upload',
+		allowedContentTypes: ['image/*'],
+	});
+
+	const add = async (files: File[]) => {
+		const staged = files.map(file => ({
+			id: crypto.randomUUID(),
+			preview: URL.createObjectURL(file), // instant feedback, no network
+			percent: 0,
+		}));
+		setItems(prev => [...prev, ...staged]);
+
+		await uploadAll(files, {
+			onFileProgress: (index, _file, { percent }) =>
+				setItems(prev => prev.map(i => (i.id === staged[index].id ? { ...i, percent } : i))),
+			onFileComplete: (index, result) =>
+				setItems(prev => prev.map(i => (i.id === staged[index].id ? { ...i, key: result.key, percent: 100 } : i))),
+		});
+	};
+
+	return (
+		<>
+			<input type="file" multiple accept="image/*" onChange={e => add(Array.from(e.target.files ?? []))} />
+			<div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, 120px)', gap: 8 }}>
+				{items.map(item => (
+					<figure key={item.id} style={{ opacity: item.key ? 1 : 0.6 }}>
+						<img src={item.preview} width={120} alt="" />
+						{!item.key && <progress value={item.percent} max={100} />}
+					</figure>
+				))}
+			</div>
+		</>
+	);
+}
+```
+
+`URL.createObjectURL` gives a preview with no network round trip. Call `URL.revokeObjectURL` when an item unmounts if the gallery is long-lived.
+
+## Private files
+
+Keep the bucket closed and mint a short-lived read URL when someone is authorised to see the file.
+
+```ts
+// app/api/files/[id]/route.ts
+import { S3 } from 'uplifty/server';
+
+const storage = new S3({
+	/* … */
+});
+
+export async function GET(_req: Request, { params }: { params: { id: string } }) {
+	const session = await auth();
+	if (!session) return new Response('Unauthorized', { status: 401 });
+
+	const file = await db.file.findUnique({ where: { id: params.id } });
+	if (!file || file.ownerId !== session.user.id) {
+		// 404 rather than 403 — a 403 confirms the file exists.
+		return new Response('Not found', { status: 404 });
+	}
+
+	const url = await storage.createDownloadUrl(file.key, 300);
+	return Response.redirect(url, 302);
+}
+```
+
+```tsx
+<img src={`/api/files/${file.id}`} alt="" />
+```
+
+The browser follows the redirect to storage and caches the image; your server handled one tiny request. Keep the window short — anyone with the resulting URL can read the object until it expires.
+
+## Confirming uploads server-side
+
+A client can mint a ticket and never upload, or upload and never tell you. If orphans matter, do not trust the client's word.
+
+**Option A — upload to a staging prefix, promote on confirmation.**
+
+```ts
+// ticket endpoint
+const ticket = await storage.createUploadTicket({
+	fileName,
+	contentType,
+	size,
+	prefix: `tmp/${session.user.id}/`,
+});
+```
+
+Add a lifecycle rule expiring `tmp/` after one day. Abandoned uploads clean themselves up. On confirmation, verify the object exists and record it.
+
+**Option B — react to storage events.** S3 event notifications → SQS/Lambda, or R2 event notifications → a Worker. The provider tells you what actually landed, so the client is never the source of truth. More setup, but exact.
+
+```mermaid
+flowchart LR
+    B[Browser] -->|PUT| S[(Storage)]
+    S -->|ObjectCreated event| Q[Queue / Worker]
+    Q -->|verified| D[(Your database)]
+```
+
+## Post-upload processing
+
+Bytes never reach your server, so resizing or virus scanning happens after the fact, triggered by an event.
+
+```ts
+// A Cloudflare Worker consuming R2 event notifications
+export default {
+	async queue(batch: MessageBatch, env: Env) {
+		for (const message of batch.messages) {
+			const { object } = message.body;
+			if (!object.key.startsWith('uploads/')) continue;
+
+			const original = await env.BUCKET.get(object.key);
+			const thumbnail = await resize(await original.arrayBuffer(), 400);
+
+			await env.BUCKET.put(object.key.replace('uploads/', 'thumbs/'), thumbnail);
+			await env.DB.prepare('UPDATE files SET thumbnail_ready = 1 WHERE key = ?').bind(object.key).run();
+		}
+	},
+};
+```
+
+For images specifically, an on-the-fly transformation service (Cloudflare Images, imgproxy, Thumbor) is usually less machinery than a pipeline that writes derivatives.
