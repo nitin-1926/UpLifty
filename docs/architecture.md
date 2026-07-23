@@ -167,3 +167,79 @@ That second test exists because of a mistake made while building this. A test in
 `redeemTicket` uses `XMLHttpRequest`. This looks dated, and it is deliberate: **`fetch` cannot report upload progress** in any shipping browser. Request streaming is Chromium-only, HTTP/2-only, and requires half-duplex opt-in. Since a progress bar is the main reason anyone wants an upload library, XHR is the boring option that works everywhere.
 
 Everything else — the ticket request itself — uses `fetch`.
+
+## Retries and expiry
+
+```mermaid
+flowchart TB
+    A["upload(file)"] --> B["request ticket"]
+    B --> C["PUT bytes"]
+    C -->|"2xx"| D["✅ UploadResult"]
+    C -->|"aborted / validation"| E["❌ throw immediately"]
+    C -->|"408, 429, 5xx, network"| F{"attempts left?"}
+    F -->|no| G["❌ throw last error"]
+    F -->|yes| H["backoff: 500ms × 2ⁿ"]
+    H --> I{"ticket expiring<br/>within 5s?"}
+    I -->|yes| B
+    I -->|no| C
+```
+
+Two decisions worth naming:
+
+**A missing status means retry.** If `xhr.onerror` fires there is no status code — the request never landed. That is a network blip, which is exactly what retries are for. A `403` is a decision the provider made deliberately, so retrying it is pointless.
+
+**An expiring ticket is refreshed, not reused.** Before a retry the client checks `Date.now() >= ticket.expiresAt - 5_000` and fetches a fresh ticket if so. Without this, a retry after a long backoff redeems a dead ticket and gets an opaque `403`. `redeemTicket` also refuses to start with an already-expired ticket, throwing the `expired` code rather than letting the provider return something unhelpful.
+
+## Concurrency
+
+`uploadAll` runs a fixed worker pool over a shared cursor:
+
+```ts
+let cursor = 0;
+let aborted = false;
+
+const worker = async () => {
+	while (cursor < files.length && !aborted) {
+		const index = cursor++;
+		try {
+			/* upload files[index] */
+		} catch (error) {
+			aborted = true;
+			throw error;
+		}
+	}
+};
+
+await Promise.all(Array.from({ length: Math.min(limit, files.length) }, worker));
+```
+
+The shared `aborted` flag matters more than it looks. `Promise.all` rejects on the first failure but does **not** stop the other promises — without the flag, the caller sees an error while workers keep uploading in the background. This was a real bug found by writing a test for the behaviour the doc comment already claimed.
+
+Aggregate progress is byte-weighted, so a 40 MB video and a 40 kB thumbnail do not contribute equally to the bar.
+
+## Bundle size
+
+| Entry point       | Gzipped  | Contents                              |
+| ----------------- | -------- | ------------------------------------- |
+| `uplifty`         | ~3.9 kB  | Client, XHR redeemer, errors, MIME    |
+| `uplifty/server`  | ~5.5 kB  | S3 class, SigV4 signer, key hygiene   |
+| `uplifty/react`   | ~4.7 kB  | `useUpload` + the client it wraps     |
+
+Zero runtime dependencies. `sideEffects: false` and separate entry points mean a browser bundle importing only `uplifty` never sees a byte of the server code. Budgets are asserted in CI, so a regression fails the build instead of quietly tripling what visitors download.
+
+## Trade-offs, stated plainly
+
+**What this design costs:**
+
+- **No server-side transformation.** Bytes never reach you, so you cannot resize an image or strip EXIF in the upload path. Do it afterwards, triggered by an S3 event — see [recipes](recipes.md#post-upload-processing).
+- **You must handle orphans.** A client can mint a ticket and vanish, or upload without telling you. Lifecycle rules on a `tmp/` prefix, or reconciliation against storage events, are the answer.
+- **CORS is now your problem.** It is the single most common first-integration failure, which is why [troubleshooting](troubleshooting.md) leads with it.
+- **Single-shot PUT.** No multipart yet, so genuinely huge files (multi-gigabyte) have no resume. Tracked as an open issue.
+
+**What it buys:** your server never touches file bytes, so upload throughput is independent of your infrastructure, and a serverless function with a 4 MB body limit can accept 5 GB files.
+
+## Further reading
+
+- [SECURITY.md](../SECURITY.md) — threat model and reporting
+- [API reference](api.md)
+- [DEVLOG.md](../DEVLOG.md) — decisions and the reasoning behind them
