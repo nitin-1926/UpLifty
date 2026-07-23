@@ -1,0 +1,47 @@
+name: Feature request
+description: Suggest a capability Uplifty does not have
+labels: ['type: feature', 'status: needs triage']
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Uplifty aims to stay small. Features that can be built on top of the existing API in a few lines usually should be, and the strongest case for adding something is a problem that cannot be solved from outside.
+
+              Requesting a **storage provider**? Use the provider template instead.
+
+    - type: textarea
+      id: problem
+      attributes:
+          label: What problem are you hitting?
+          description: Describe the situation, not the solution.
+      validations:
+          required: true
+
+    - type: textarea
+      id: workaround
+      attributes:
+          label: What are you doing about it today?
+          description: If there is no workaround, say so — that is useful signal.
+      validations:
+          required: true
+
+    - type: textarea
+      id: proposal
+      attributes:
+          label: What would you like instead?
+          description: Sketch the API if you have one in mind.
+          render: ts
+
+    - type: dropdown
+      id: area
+      attributes:
+          label: Which part of the library?
+          options:
+              - Browser client
+              - Server / ticket minting
+              - React hook
+              - Types or the UploadTicket contract
+              - Documentation
+              - Not sure
+      validations:
+          required: true
