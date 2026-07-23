@@ -1,0 +1,169 @@
+# Architecture
+
+Why Uplifty is built the way it is, and what happens on each side of the wire.
+
+## The shape of the problem
+
+Getting a file from a browser into cloud storage has three possible shapes, and two of them are wrong.
+
+```mermaid
+flowchart TB
+    subgraph one ["① Proxy through your server"]
+        A1[Browser] -->|100 MB| A2[Your server] -->|100 MB| A3[(Storage)]
+    end
+    subgraph two ["② Credentials in the browser"]
+        B1["Browser<br/>🔑 holds secret key"] -->|100 MB| B3[(Storage)]
+    end
+    subgraph three ["③ Presigned direct upload"]
+        C1[Browser] -.->|"~200 bytes"| C2["Your server<br/>🔑 holds secret key"]
+        C2 -.->|"signed URL"| C1
+        C1 -->|100 MB| C3[(Storage)]
+    end
+
+    style two fill:#ffe0e0,stroke:#d94a4a
+    style three fill:#e0ffe0,stroke:#4ad94a
+```
+
+**①** costs double bandwidth, holds the file in your server's memory or disk, and collides with the request-body limits and timeouts of every serverless platform. Vercel caps a serverless function body at a few megabytes; a video upload is not going through it.
+
+**②** is what `uplifty@1.0.0` did, and it is a credential leak. Anything in a browser bundle is public: `view-source` finds it, and so does anyone scraping your JS. This library exists largely because that version shipped.
+
+**③** is the only correct shape. The cost is complexity — SigV4 signing, CORS, expiry, progress, retries — which is what Uplifty packages.
+
+## Two halves that never meet
+
+```mermaid
+flowchart TB
+    subgraph pkg ["npm: uplifty"]
+        direction TB
+        subgraph b ["Browser-safe"]
+            I["<b>uplifty</b><br/>client/index.ts<br/>client/redeem.ts"]
+            R["<b>uplifty/react</b><br/>useUpload"]
+            R --> I
+        end
+        subgraph s ["Server-only"]
+            SV["<b>uplifty/server</b><br/>server/s3.ts<br/>server/sigv4.ts<br/>server/keys.ts"]
+        end
+        T["<b>types.ts</b> — the UploadTicket contract<br/><i>imports nothing</i>"]
+        I -.-> T
+        SV -.-> T
+    end
+
+    style b fill:#e8f4ff,stroke:#4a90d9
+    style s fill:#fff4e6,stroke:#d99b4a
+    style T fill:#f0e8ff,stroke:#8a4ad9
+```
+
+`uplifty` and `uplifty/server` never import each other. They share only `types.ts` and `errors.ts`. `types.ts` is pure type declarations and compiles away to nothing; `errors.ts` is a small runtime module — the `UpliftyError` class — that is duplicated into each bundle rather than linking the two halves together.
+
+This is not a convention that reviewers must remember. It is enforced:
+
+```yaml
+# .github/workflows/ci.yml → npm run smoke
+if grep -qE 'aws4_request|secretAccessKey' dist/index.js; then
+  echo "::error::Server-side signing code leaked into the browser entry point"
+  exit 1
+fi
+```
+
+A refactor that accidentally imports `../server` from client code inlines the signer into the browser bundle, and the build fails. The property the architecture depends on is checked mechanically, on every pull request.
+
+The inverse is checked too — that `dist/server/index.js` *does* contain the signer — because otherwise deleting the signer entirely would make the first check pass.
+
+## The `UploadTicket` contract
+
+Everything hinges on one interface:
+
+```ts
+interface UploadTicket {
+	method: 'PUT'; // a union, so adding multipart POST later is not breaking
+	url: string;
+	headers?: Record<string, string>;
+	key: string;
+	publicUrl?: string;
+	expiresAt: number;
+}
+```
+
+Note what is absent: no provider name, no region, no bucket, no credentials. The browser receives a URL, a method, and some headers. It sends bytes there. It cannot tell S3 from R2 from MinIO, and it does not need to.
+
+Three consequences follow:
+
+1. **Swapping providers requires no client change.** Change the server constructor; the browser bundle is unaffected.
+2. **New providers need no client work.** Azure Blob and GCS produce a different signature over a different URL — but still a URL, a method, and headers. That is why the roadmap can add them without a breaking change.
+3. **The ticket is auditable.** It is JSON crossing your own API. You can log it, test against a fixture, or hand-craft one.
+
+## What makes a ticket safe
+
+A ticket is a **capability**: it authorises one specific action and nothing more.
+
+```mermaid
+flowchart LR
+    subgraph ticket ["One ticket authorises exactly:"]
+        A["<b>one object key</b><br/>chosen by your server"]
+        B["<b>one content type</b><br/>bound into the signature"]
+        C["<b>one byte length</b><br/>bound into the signature"]
+        D["<b>one short window</b><br/>default 15 minutes"]
+    end
+```
+
+The binding is the important part. `createUploadTicket` signs these headers:
+
+```ts
+const signedHeaders = {
+	'content-type': contentType,
+	'content-length': String(size),
+	// plus x-amz-meta-* for any metadata
+};
+```
+
+Because they are in the signature's `SignedHeaders` list, the storage provider recomputes the signature over the headers it actually received. A client that declares a 1 MB PNG and then sends a 4 GB executable produces a mismatch, and **S3 rejects the request** — your server is not involved and does not need to be.
+
+This is what separates real enforcement from a check you hope the client respects. The `maxSize` and `allowedContentTypes` options on the *browser* client are UX conveniences: they fail fast with a good message, and anyone can bypass them by calling the endpoint directly. The identically named options on the *server* are the enforcement, because they gate what gets signed.
+
+One caveat worth stating plainly: binding `content-length` fixes the declared size, but a client can always declare a small size and simply upload that much. What it cannot do is exceed what your server approved.
+
+### Headers the browser controls
+
+```ts
+const BROWSER_CONTROLLED_HEADERS = new Set(['host', 'content-length']);
+```
+
+`content-length` is signed but deliberately **excluded from `ticket.headers`**. XHR throws if a script tries to set it — browsers reserve it — and computes it from the body automatically. So it is bound into the signature (enforcement) but not handed back for the client to set (which would throw). Same for `host`.
+
+This asymmetry is the kind of detail that costs an afternoon when you build this yourself.
+
+## Signing, without an SDK
+
+The signer is roughly 150 lines implementing AWS Signature Version 4 query-string authentication on WebCrypto.
+
+```mermaid
+flowchart TB
+    A["Canonical request<br/>method + path + query + headers + UNSIGNED-PAYLOAD"] --> B["SHA-256"]
+    B --> C["String to sign<br/>AWS4-HMAC-SHA256 + timestamp + scope + hash"]
+    D["secretAccessKey"] --> E["HMAC(date)"] --> F["HMAC(region)"] --> G["HMAC(service)"] --> H["HMAC('aws4_request')<br/>= signing key"]
+    C --> I["HMAC(stringToSign, signingKey)"]
+    H --> I
+    I --> J["X-Amz-Signature"]
+```
+
+**Why not `@aws-sdk/s3-request-presigner`?** Three reasons, in order of weight:
+
+1. **Size.** The SDK plus its presigner is hundreds of kilobytes and dozens of transitive dependencies. The whole point of Uplifty is a small server module and a 3.9 kB browser module.
+2. **Runtime reach.** The SDK assumes Node built-ins in places. WebCrypto runs unmodified on Cloudflare Workers, Deno, Bun, and Vercel Edge.
+3. **Zero dependencies.** Nothing to audit, nothing to update, no transitive supply-chain surface.
+
+**The obvious objection is that hand-rolled crypto is a bad idea**, and that is usually right. Two things make it defensible here. First, SigV4 is a *construction over* HMAC-SHA256, not new cryptography — the primitive is `crypto.subtle`, and the code arranges strings around it. Second, the arrangement is verified against external sources rather than against itself:
+
+- **AWS's own published test vector** for a presigned GET, asserting the exact expected signature `aeeed9bb…`.
+- **A differential test against `node:crypto`**, deriving the signing key through an independent HMAC chain across four region/service combinations.
+
+That second test exists because of a mistake made while building this. A test initially asserted a signing-key constant that turned out to be wrong; the implementation was correct. The lesson recorded in [DEVLOG.md](../DEVLOG.md): *a crypto test must assert against an external source; a constant you cannot cite is worth less than a second implementation you can run.*
+
+> **Honest caveat:** the signer matches AWS's published vector and an independent implementation, but end-to-end uploads against a live bucket are tracked as an open integration-test issue. Signature correctness and wire correctness are different claims.
+
+## Why XHR, not fetch
+
+`redeemTicket` uses `XMLHttpRequest`. This looks dated, and it is deliberate: **`fetch` cannot report upload progress** in any shipping browser. Request streaming is Chromium-only, HTTP/2-only, and requires half-duplex opt-in. Since a progress bar is the main reason anyone wants an upload library, XHR is the boring option that works everywhere.
+
+Everything else — the ticket request itself — uses `fetch`.
