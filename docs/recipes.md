@@ -198,3 +198,177 @@ export default {
 ```
 
 For images specifically, an on-the-fly transformation service (Cloudflare Images, imgproxy, Thumbor) is usually less machinery than a pipeline that writes derivatives.
+
+## Per-user quotas
+
+Enforce in the ticket endpoint — it is the chokepoint every upload passes through.
+
+```ts
+export async function POST(request: Request) {
+	const session = await auth();
+	if (!session) return new Response('Unauthorized', { status: 401 });
+
+	const { fileName, contentType, size } = await request.json();
+
+	const used = await db.file.aggregate({
+		where: { ownerId: session.user.id },
+		_sum: { size: true },
+	});
+	const quota = 1024 * 1024 * 1024; // 1 GB
+
+	if ((used._sum.size ?? 0) + size > quota) {
+		return Response.json({ error: 'Storage quota exceeded' }, { status: 413 });
+	}
+
+	const ticket = await storage.createUploadTicket({
+		fileName,
+		contentType,
+		size,
+		prefix: `users/${session.user.id}/`,
+	});
+	return Response.json(ticket);
+}
+```
+
+Because `size` is bound into the signature, a client that lies about it cannot then upload more — the provider rejects the mismatch. That is what makes a quota check at ticket time trustworthy rather than advisory.
+
+## Replacing an existing file
+
+Pass an explicit `key` to overwrite in place:
+
+```ts
+const ticket = await storage.createUploadTicket({
+	fileName,
+	contentType,
+	size,
+	key: `users/${userId}/avatar.png`, // stable key, overwritten each time
+});
+```
+
+Two caveats. Overwrites are your responsibility — Uplifty's generated keys are collision-free precisely to avoid this, and an explicit key opts out. And CDNs will serve the old file until the cache expires, so either purge on write or add a cache-busting query parameter when rendering.
+
+## Resumable-ish uploads for large files
+
+Multipart is not implemented yet ([tracked as an open issue](https://github.com/nitin-1926/UpLifty/issues)). Until then, two mitigations for large files:
+
+**Raise the ticket lifetime**, so a slow connection does not expire mid-upload:
+
+```ts
+// Clamped to the 7-day ceiling; anything above it throws `config`.
+const expiresIn = Math.min(604_800, Math.max(900, Math.ceil(size / 50_000))); // assume ≥50 kB/s
+const ticket = await storage.createUploadTicket({ fileName, contentType, size, expiresIn });
+```
+
+**Raise retries and backoff**, since a failure means starting over:
+
+```ts
+const uplifty = new Uplifty({
+	getTicket: '/api/upload',
+	retries: 4,
+	retryDelay: 2000,
+});
+```
+
+For genuinely huge files — multi-gigabyte video — a single PUT with no resume is the wrong tool. Wait for multipart, or use a dedicated tool for that path.
+
+## Testing against MinIO
+
+Real integration tests, no cloud account.
+
+```yaml
+# docker-compose.test.yml
+services:
+    minio:
+        image: minio/minio
+        command: server /data
+        environment:
+            MINIO_ROOT_USER: minioadmin
+            MINIO_ROOT_PASSWORD: minioadmin
+        ports: ['9000:9000']
+```
+
+```ts
+import { MinIO } from 'uplifty/server';
+import { beforeAll, expect, it } from 'vitest';
+
+const storage = MinIO({
+	endpoint: 'http://localhost:9000',
+	accessKeyId: 'minioadmin',
+	secretAccessKey: 'minioadmin',
+	bucket: 'test',
+});
+
+it('round-trips a file', async () => {
+	const body = 'hello';
+	const ticket = await storage.createUploadTicket({
+		fileName: 'test.txt',
+		contentType: 'text/plain',
+		size: body.length,
+	});
+
+	const put = await fetch(ticket.url, {
+		method: 'PUT',
+		headers: { ...ticket.headers, 'content-length': String(body.length) },
+		body,
+	});
+	expect(put.ok).toBe(true);
+
+	const readUrl = await storage.createDownloadUrl(ticket.key);
+	expect(await (await fetch(readUrl)).text()).toBe(body);
+
+	await storage.deleteObject(ticket.key);
+});
+```
+
+This exercises the real wire format, which unit tests against a mocked signer cannot.
+
+## Sharing one config across projects
+
+If several apps upload to the same storage, put the configured instance in one place rather than repeating options.
+
+```ts
+// packages/storage/src/index.ts
+import { R2 } from 'uplifty/server';
+
+export const storage = R2({
+	accountId: process.env.CF_ACCOUNT_ID!,
+	accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+	secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+	bucket: process.env.R2_BUCKET!,
+	publicUrl: process.env.CDN_URL,
+	maxSize: 25 * 1024 * 1024,
+	allowedContentTypes: ['image/*', 'application/pdf'],
+});
+
+/** Every app gets the same limits and the same key layout. */
+export const ticketFor = (userId: string, request: { fileName: string; contentType: string; size: number }) =>
+	// Fields are listed explicitly, never spread. A spread of a request body
+	// would let a client pass its own `key` and overwrite another user's object.
+	storage.createUploadTicket({
+		fileName: request.fileName,
+		contentType: request.contentType,
+		size: request.size,
+		prefix: `users/${userId}/`,
+	});
+```
+
+```ts
+// any app
+import { ticketFor } from '@acme/storage';
+
+export async function POST(request: Request) {
+	const session = await auth();
+	if (!session) return new Response('Unauthorized', { status: 401 });
+	return Response.json(await ticketFor(session.user.id, await request.json()));
+}
+```
+
+The client side needs no shared package — `new Uplifty({ getTicket: '/api/upload' })` is already the whole integration.
+
+---
+
+## See also
+
+- [API reference](api.md)
+- [Troubleshooting](troubleshooting.md)
+- [Runnable examples](../examples/)
