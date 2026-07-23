@@ -1,0 +1,56 @@
+name: Storage provider request
+description: Ask for support for a storage provider Uplifty does not handle yet
+labels: ['type: feature', 'provider', 'status: needs triage']
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Uplifty already supports anything that speaks the S3 API. Before filing, check whether your provider offers an S3-compatible endpoint — if it does, `new S3({ endpoint, forcePathStyle })` probably already works, and the only thing missing is a convenience preset.
+
+    - type: input
+      id: provider
+      attributes:
+          label: Provider
+          placeholder: Google Cloud Storage
+      validations:
+          required: true
+
+    - type: dropdown
+      id: s3compat
+      attributes:
+          label: Does it offer an S3-compatible API?
+          options:
+              - 'Yes — this is just a preset request'
+              - 'No — it needs its own signing implementation'
+              - 'Not sure'
+      validations:
+          required: true
+
+    - type: input
+      id: docs
+      attributes:
+          label: Link to its signed/presigned upload documentation
+      validations:
+          required: true
+
+    - type: textarea
+      id: shape
+      attributes:
+          label: How does its direct upload work?
+          description: |
+              The browser client redeems an `UploadTicket`, so the useful detail is how this provider's upload maps onto one:
+
+              - HTTP method (`PUT` or `POST`)
+              - Required headers (Azure needs `x-ms-blob-type: BlockBlob`, for example)
+              - Required form fields, for multipart POST uploads
+              - Whether the URL is signed offline, or requires an API call to the vendor first
+      validations:
+          required: true
+
+    - type: checkboxes
+      id: constraints
+      attributes:
+          label: Constraints
+          options:
+              - label: I understand new providers must add zero runtime dependencies (signing via WebCrypto)
+              - label: I am willing to work on this
