@@ -130,3 +130,95 @@ new S3({ /* … */, endpoint: 'https://s3.example.com', forcePathStyle: true });
 The `R2`, `MinIO`, and `Supabase` presets set this already. If you configured `S3` by hand, you probably need it.
 
 ---
+
+## Upload succeeds but `result.etag` is `undefined`
+
+`ExposeHeaders: ["ETag"]` is missing from the CORS rule. The browser hides response headers from JavaScript unless they are explicitly exposed. The upload itself worked — only the ETag is unavailable.
+
+## Upload succeeds but `result.url` returns 403
+
+`publicUrl` (or the default object URL) points at a private bucket. Expected: buckets should be private. For private files, mint a read URL on demand:
+
+```ts
+const url = await storage.createDownloadUrl(key, 300);
+```
+
+For genuinely public assets, see [making files publicly readable](aws-s3-setup.md#making-files-publicly-readable) — CloudFront in front of a private bucket beats a public bucket.
+
+## Progress jumps straight to 100%
+
+The file is small enough to fit in one network buffer, so there was nothing to report in between. Uplifty always emits a final 100% tick on success because some browsers skip it. Nothing is wrong.
+
+## Progress stalls at 100% before completing
+
+Normal. `xhr.upload.onprogress` reports bytes handed to the OS socket, not bytes acknowledged by the server. The gap is the provider processing the request. For large files this can be several seconds — show a "finishing" state rather than a stuck bar.
+
+---
+
+## `UpliftyError: code 'ticket'`
+
+Your endpoint, not the storage provider. Check `error.status` and `error.response`:
+
+| `status`    | Meaning                                                                     |
+| ----------- | --------------------------------------------------------------------------- |
+| `401`/`403` | Your auth rejected the request — cookies not sent, or the token expired      |
+| `404`       | Wrong `getTicket` path                                                      |
+| `500`       | Your handler threw — check server logs                                      |
+| `undefined` | The request never landed: wrong origin, dev server down, or a network blip   |
+
+"Ticket endpoint returned a malformed ticket" means the response was not JSON with `url` and `method`. A common cause is a framework wrapping the response, e.g. `{ data: ticket }` — return the ticket at the top level.
+
+## `UpliftyError: code 'config'`
+
+A setup bug. Thrown at construction when `getTicket` is missing on the client, or when `accessKeyId`/`secretAccessKey`/`region`/`bucket` is missing or malformed on the server (an invalid bucket name or endpoint URL) — usually an environment variable that is undefined here. Also thrown at signing time for an `expiresIn` outside 1–604800 seconds, or a runtime without WebCrypto. Never swallow this one.
+
+## `crypto.randomUUID is not a function` / `crypto.subtle is undefined`
+
+The server module needs WebCrypto, which requires **Node 18+**. On older Node, upgrade. In a browser this appears when a non-secure origin is used — WebCrypto requires HTTPS or `localhost`. If you see it in the browser at all, something is importing `uplifty/server` into client code, which is a much bigger problem: **your credentials are in the browser bundle.** Find the import and rotate the keys.
+
+---
+
+## Debugging checklist
+
+When something is wrong and you want to bisect quickly:
+
+```ts
+// 1. Does a ticket mint at all? (server-side, no browser involved)
+const ticket = await storage.createUploadTicket({
+	fileName: 'test.txt',
+	contentType: 'text/plain',
+	size: 5,
+});
+console.log(ticket);
+
+// 2. Is the signature well-formed?
+const url = new URL(ticket.url);
+console.log({
+	host: url.host,
+	path: url.pathname,
+	signedHeaders: url.searchParams.get('X-Amz-SignedHeaders'),
+	expires: url.searchParams.get('X-Amz-Expires'),
+	credential: url.searchParams.get('X-Amz-Credential'), // check the region here
+});
+
+// 3. Does it work outside a browser? (isolates CORS)
+const res = await fetch(ticket.url, {
+	method: 'PUT',
+	headers: { ...ticket.headers, 'content-length': '5' },
+	body: 'hello',
+});
+console.log(res.status, await res.text());
+```
+
+Step 3 succeeding while the browser fails means CORS, definitively. Step 3 failing means credentials, IAM, region, or endpoint — and the response body usually names which.
+
+## Still stuck
+
+Open an issue with:
+
+- Provider and region
+- The output of the three debugging steps above (**redact the signature and credential query parameters**)
+- Your CORS rule
+- `error.code`, `error.status`, and `error.response`
+
+[github.com/nitin-1926/UpLifty/issues](https://github.com/nitin-1926/UpLifty/issues)
