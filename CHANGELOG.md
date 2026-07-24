@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.0.0] - 2026-07-27
+
+Complete redesign. 2.0 shares no API with 1.x — see [MIGRATION.md](./MIGRATION.md).
+
+### Security
+
+- **1.x required AWS credentials in browser code, exposing them to every visitor.** The architecture is inverted in 2.0: secrets stay on the server, which mints short-lived presigned tickets. Anyone who shipped a 1.x integration should rotate their IAM access key. All `1.x` releases will be deprecated on npm when 2.0.0 publishes.
+- Upload constraints are now enforced at the storage provider rather than on trust. `content-type` and `content-length` are bound into the signature, so a ticket issued for a 2 MB PNG cannot be redeemed for a 5 GB binary.
+- Object keys are validated against path traversal, empty segments, control characters and the 1024-byte S3 limit.
+
+### Added
+
+- `uplifty/server` — presigned ticket minting. `S3` plus presets for Cloudflare R2, DigitalOcean Spaces, MinIO, Backblaze B2, Wasabi, Tigris and Supabase Storage.
+- `uplifty` — zero-dependency browser client, 3.9 kB gzipped, with byte-accurate progress, `AbortSignal` cancellation, retry with exponential backoff, and automatic ticket refresh when one expires mid-retry.
+- `uplifty/react` — the `useUpload` hook the 1.x README had promised, including abort-on-unmount.
+- The `UploadTicket` contract: a transport-neutral description of one upload, so the browser never learns which provider it is talking to.
+- Hand-rolled AWS SigV4 signer built on WebCrypto, verified against AWS's published presigned-URL test vector and cross-checked against `node:crypto`.
+- `createDownloadUrl()` for reading from private buckets, and `deleteObject()`.
+- `UpliftyError` with stable machine-readable codes: `aborted`, `validation`, `ticket`, `upload`, `expired`, `config`.
+- CJS builds alongside ESM, and subpath exports so the server half can never be bundled into client code.
+- 121 tests, plus CI on Node 18/20/22.
+
+### Changed
+
+- `upload()` now takes a single `File`; `uploadAll()` takes an array. 1.x's `upload()` took an array while its documentation described a single file.
+- Progress events are `{ loaded, total, percent }`. Status and errors are no longer folded into them.
+- Results are `{ key, url, fileName, size, contentType, etag }`. `fileId` is replaced by `key`; `mimeType` is now `contentType`.
+- `maxConcurrentUploads` — declared but never used in 1.x — is now `concurrency`, and actually bounds parallelism.
+- Minimum Node version raised from 14 to 18, for global WebCrypto and `fetch`.
+
+### Fixed
+
+- Generated object keys now include a UUID. In 1.x two users uploading `photo.jpg` silently overwrote each other.
+- Progress callbacks are no longer deferred through `setTimeout`, which could deliver a progress event after completion.
+- `getPresignedUrl()` was declared on the provider interface in 1.x but never implemented, and `@aws-sdk/s3-request-presigner` was a dependency that was never imported.
+- `tsconfig` declared no DOM lib while the entire API was built on `File`.
+
+### Removed
+
+- All `@aws-sdk/*` dependencies. The package now has zero runtime dependencies.
+- `StorageType` enum, `FolderPath` enum and MIME-based automatic folder routing.
+- `S3StorageProvider`, `getConfig()`, and the `generateUniqueId` / `getDestinationFolder` / `getFileExtension` helpers.
+
+## [1.0.0] - 2025-11-15
+
+Deprecated. See the security note above.
+
+[2.0.0]: https://github.com/nitin-1926/UpLifty/releases/tag/v2.0.0
