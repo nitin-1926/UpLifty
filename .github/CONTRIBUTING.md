@@ -1,254 +1,110 @@
 # Contributing to Uplifty
 
-Thank you for your interest in contributing to Uplifty! This document provides guidelines and instructions for contributing.
+Thanks for helping out. This is a small, deliberately minimal library — the bar for adding surface area is high, and the bar for adding a dependency is higher.
 
-## How to Contribute
-
-### Reporting Bugs
-
-1. Check if the bug has already been reported in [Issues](https://github.com/nitin-1926/UpLifty/issues)
-2. If not, create a new issue with:
-    - Clear title and description
-    - Steps to reproduce
-    - Expected vs actual behavior
-    - Environment details (Node version, OS, etc.)
-    - Code samples if applicable
-
-### Suggesting Features
-
-1. Check existing [Issues](https://github.com/nitin-1926/UpLifty/issues) and [Discussions](https://github.com/nitin-1926/UpLifty/discussions)
-2. Create a new discussion or issue describing:
-    - The problem you're trying to solve
-    - Your proposed solution
-    - Any alternative solutions you've considered
-    - How it fits with the project's goals
-
-### Pull Requests
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Make your changes
-4. Test your changes
-5. Commit with clear messages (`git commit -m 'Add amazing feature'`)
-6. Push to your branch (`git push origin feature/amazing-feature`)
-7. Open a Pull Request
-
-## Development Setup
-
-### Prerequisites
-
--   Node.js >= 14.0.0
--   npm >= 7.0.0
-
-### Setup Steps
+## Getting started
 
 ```bash
-# Clone your fork
-git clone https://github.com/YOUR_USERNAME/UpLifty.git
+git clone https://github.com/nitin-1926/UpLifty.git
 cd UpLifty
-
-# Install dependencies
 npm install
-
-# Build the project
-npm run build
-
-# Run linter
-npm run lint
+npm run check   # typecheck + lint + tests
 ```
 
-### Project Structure
+Requires Node 18+.
+
+| Command                 | Purpose                    |
+| ----------------------- | -------------------------- |
+| `npm test`              | Run the suite once         |
+| `npm run test:watch`    | Watch mode                 |
+| `npm run test:coverage` | Coverage report            |
+| `npm run typecheck`     | `tsc --noEmit`             |
+| `npm run lint`          | ESLint                     |
+| `npm run format`        | Prettier                   |
+| `npm run build`         | Build to `dist/` with tsup |
+| `npm run check`         | Everything CI runs         |
+
+## Project shape
 
 ```
-uplifty/
-├── src/
-│   ├── index.ts              # Main entry point
-│   ├── core/                 # Core functionality
-│   │   ├── uplifty.ts       # Main Uplifty class
-│   │   └── utils.ts         # Utility functions
-│   ├── providers/           # Storage providers
-│   │   ├── base.ts          # Provider interface
-│   │   ├── s3.ts            # S3 implementation
-│   │   └── index.ts         # Provider exports
-│   └── types/               # TypeScript types
-├── examples/                # Usage examples
-├── dist/                    # Built files (not in repo)
-└── tests/                   # Tests (future)
+src/
+├── types.ts          UploadTicket contract — shared by both halves
+├── errors.ts         UpliftyError and its stable codes
+├── mime.ts           Content-type guessing
+├── client/           Browser half. Zero dependencies. Never imports server/
+│   ├── index.ts      Uplifty class: tickets, retry, concurrency
+│   └── redeem.ts     XHR upload with progress and abort
+├── server/           Server half. Holds credentials. Never imported by client/
+│   ├── sigv4.ts      AWS SigV4 presigning via WebCrypto
+│   ├── s3.ts         S3 provider
+│   ├── presets.ts    Per-vendor configuration
+│   └── keys.ts       Key generation and validation
+├── react/            useUpload hook. react is an optional peer dependency
+└── __tests__/
 ```
 
-## Adding a New Storage Provider
+**The one rule that matters:** nothing in `src/client/` or `src/react/` may import from `src/server/`. That separation is what keeps credentials out of browser bundles, and CI checks the built output for it.
 
-### 1. Create Provider File
+## Adding a storage provider
 
-Create `src/providers/your-provider.ts`:
+### S3-compatible (R2, Spaces, MinIO, Backblaze, …)
 
-```typescript
-import { StorageProvider, BaseStorageConfig } from './base';
-import { FileToUpload, UploadOptions, UploadResult } from '../types';
+Usually about ten lines. Add a preset to `src/server/presets.ts`:
 
-export interface YourProviderConfig extends BaseStorageConfig {
-	type: StorageType.YOUR_PROVIDER;
-	yourProvider: {
-		// Your provider-specific config
-		apiKey: string;
-		endpoint: string;
-	};
-}
-
-export class YourProviderStorageProvider implements StorageProvider {
-	private config: YourProviderConfig;
-
-	constructor(config: YourProviderConfig) {
-		this.config = config;
-		// Initialize your provider
-	}
-
-	async upload(fileToUpload: FileToUpload, options?: UploadOptions): Promise<UploadResult> {
-		// Implement upload logic
-	}
-}
-```
-
-### 2. Update Types
-
-Add to `src/types/index.ts`:
-
-```typescript
-export enum StorageType {
-	S3 = 's3',
-	YOUR_PROVIDER = 'your-provider',
-}
-
-export interface YourProviderConfig {
-	// Your config interface
-}
-```
-
-### 3. Export Provider
-
-Add to `src/providers/index.ts`:
-
-```typescript
-export { YourProviderStorageProvider } from './your-provider';
-```
-
-### 4. Update Main Class
-
-Update `src/core/uplifty.ts` to support your provider:
-
-```typescript
-private initializeProvider(): void {
-  switch (this.config.type) {
-    case StorageType.S3:
-      this.storageProvider = new S3StorageProvider(this.config as S3StorageConfig);
-      break;
-    case StorageType.YOUR_PROVIDER:
-      this.storageProvider = new YourProviderStorageProvider(this.config as YourProviderConfig);
-      break;
-    default:
-      throw new Error(`Storage type "${this.config.type}" is not supported`);
-  }
-}
-```
-
-### 5. Add Tests
-
-Create tests for your provider (when test suite is set up).
-
-### 6. Documentation
-
--   Add usage example to `examples/`
--   Update `README.md` with provider documentation
--   Add provider-specific configuration guide
-
-## Code Style
-
-### TypeScript
-
--   Use TypeScript strict mode
--   Provide type annotations for public APIs
--   Use interfaces for object shapes
--   Use enums for fixed sets of values
-
-### Naming Conventions
-
--   Classes: `PascalCase`
--   Functions: `camelCase`
--   Constants: `UPPER_SNAKE_CASE`
--   Files: `kebab-case.ts` or `camelCase.ts`
-
-### Comments
-
--   Use JSDoc for public APIs
--   Explain "why" not "what" in comments
--   Keep comments up to date
-
-Example:
-
-```typescript
+```ts
 /**
- * Uploads a file to the configured storage provider
- * @param file - The file to upload
- * @param options - Upload options including progress callbacks
- * @returns Promise resolving to upload result with URL and metadata
+ * Vendor name, with anything a user would otherwise have to look up.
+ *
+ * @param region - Whatever shape this vendor uses, with an example.
  */
-async upload(file: File, options?: UploadOptions): Promise<UploadResult> {
-  // Implementation
-}
+export const Vendor = (options: PresetOptions & { region: string }): S3 =>
+	new S3({
+		...options,
+		region: options.region,
+		endpoint: `https://s3.${options.region}.vendor.com`,
+		// forcePathStyle: true — only if the vendor lacks wildcard DNS
+	});
 ```
+
+Then add a test to `src/__tests__/s3.test.ts` asserting the resolved host and path, export it from `src/server/index.ts`, and add a line to the README provider list.
+
+### Not S3-compatible (GCS, Azure, Cloudflare Images, …)
+
+More involved, and each has an open issue with the research already done. The contract to satisfy is `UploadTicket` in `src/types.ts` — if you can express the upload as a method, a URL, headers and optional form fields, the existing browser client will redeem it with no changes. **Do not modify the browser client to special-case a provider.** If a provider genuinely cannot be expressed in the ticket shape, that is a design discussion for the issue, not a patch.
+
+New providers must not add a runtime dependency. Signing is HMAC or RSA over a canonical string, and WebCrypto does both.
 
 ## Testing
 
-(Tests will be added in future versions)
+Every behavioural change needs a test. Some guidance specific to this codebase:
 
-```bash
-npm test
-```
+- **Crypto is tested against external vectors, never against itself.** `sigv4.test.ts` asserts AWS's published signature and cross-checks key derivation against `node:crypto`. A test that captures whatever the implementation currently produces proves nothing. If you touch the signer, the AWS vector must still pass.
+- **Client tests use a fake `XMLHttpRequest`**, since the point is progress, abort and retry behaviour rather than network plumbing.
+- **Test the boundary, not the happy path only.** Validation, traversal attempts, expiry and abort are where the bugs live.
 
-## Documentation
+## Style
 
--   Keep README.md up to date
--   Update MIGRATION.md for breaking changes
--   Add examples for new features
--   Update TypeScript types
+Prettier and ESLint are configured; run `npm run format` before pushing. Beyond that:
 
-## Commit Messages
+- Comments explain **why**, not what. If a comment restates the code, delete it.
+- Public API gets TSDoc. Include the units — seconds or milliseconds, bytes or kilobytes.
+- No `any`. No `console`.
+- Prefer deleting code over adding an option.
 
-Follow conventional commits:
+## Pull requests
 
--   `feat: Add new feature`
--   `fix: Fix bug`
--   `docs: Update documentation`
--   `refactor: Refactor code`
--   `test: Add tests`
--   `chore: Update dependencies`
+1. Branch from `main`.
+2. Make the change, with tests.
+3. `npm run check` must pass.
+4. Add a `CHANGELOG.md` entry under an `## [Unreleased]` heading.
+5. Open the PR and describe what changed and why. Link the issue if there is one.
 
-Examples:
+Small, focused PRs get reviewed quickly. A PR that reformats half the repo alongside a one-line fix does not.
 
-```
-feat: Add Google Cloud Storage provider
-fix: Handle upload errors correctly
-docs: Update README with new examples
-refactor: Simplify S3 provider initialization
-```
+## Reporting bugs
 
-## Release Process
+Open an [issue](https://github.com/nitin-1926/UpLifty/issues/new/choose) with your Uplifty version, runtime, storage provider, a minimal reproduction, and what you expected versus what happened.
 
-(For maintainers)
+**Never paste real credentials, presigned URLs or bucket names into an issue.** A presigned URL is a working credential until it expires.
 
-1. Update version in `package.json`
-2. Update `MIGRATION.md` if breaking changes
-3. Update `README.md` with new features
-4. Commit: `chore: Release v0.x.0`
-5. Tag: `git tag v0.x.0`
-6. Push: `git push && git push --tags`
-7. Publish: `npm publish`
-
-## Questions?
-
--   Open a [Discussion](https://github.com/nitin-1926/UpLifty/discussions)
--   Ask in an [Issue](https://github.com/nitin-1926/UpLifty/issues)
-
-Thank you for contributing! 🎉
-
-
+Security vulnerabilities go through [SECURITY.md](../SECURITY.md), not the issue tracker.
