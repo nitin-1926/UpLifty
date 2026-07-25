@@ -63,3 +63,122 @@ Also hardened: metadata names are validated as RFC 7230 tokens (a `;` was splitt
 **Judgement call I made against a recommendation.** The security review suggested clamping a per-ticket `expiresIn` to the instance value as a ceiling. Declined: `docs/recipes.md` legitimately raises it for large files, and clamping would break that. The real defect was spreading client input, which is now fixed at the source and in every example — a ceiling would have papered over it while breaking a documented use.
 
 **Lesson.** Five lenses found five disjoint classes of defect; no single reviewer would have caught more than a fifth of this. But the ranking is not what I expected going in — the highest-value finding was in the *test* code, not the product code. Verification that has never been observed failing is not verification.
+
+
+### 2026-07-27 — Publish via staged release, not a CI token
+
+**Context.** The release pipeline drafted earlier today used the conventional pattern: an `NPM_TOKEN` repo secret, `npm publish --provenance` in CI. My Lord pushed back while creating the token — npm's own UI now warns that 2FA-bypass granular access tokens carry security risk and points at trusted publishing instead — and asked whether publishing locally with 2FA would be better.
+
+**The pushback was right, and the framing was too narrow.** Checked the current state rather than relying on training data:
+
+| Deprecation stage | Effect on 2FA-bypass granular access tokens                                    |
+| ----------------- | ------------------------------------------------------------------------------ |
+| ~August 2026      | Lose sensitive account, package, and org actions                                |
+| ~January 2027     | Lose direct publishing; reduced to staging, which a human must approve          |
+
+So the original pipeline had a expiry date roughly six months out. But the proposed fix — publish locally with an interactive OTP, which is what `claude-code-profile-manager` does — trades one real property for another: **provenance requires an OIDC token that only a cloud CI runner can obtain**, so a local publish can never produce it.
+
+**Decision: staged publishing (GA May 2026) instead of either.** CI runs `npm stage publish` authenticated by trusted publishing (OIDC); the tarball lands in a staging queue nobody can install from; a human approves it with `npm stage approve`, which requires 2FA and explicitly **cannot** be done with an OIDC token. That resolves the trade rather than picking a side:
+
+- no long-lived token exists anywhere — none in CI secrets, none in `~/.npmrc`
+- provenance is generated automatically (do not pass `--provenance`; it is implied)
+- a compromised workflow or stolen credential can only ever *stage* a version
+- the 2FA gate stays on My Lord's own device, which was the actual requirement
+
+**Rejected: parsing `npm stage list` to auto-approve.** The stage id could be scraped and fed straight to `npm stage approve`. Two reasons not to. `npm stage list` is a human-facing format with no documented schema, so a parser would break silently the first time npm reformats it — and writing one against a guessed shape is exactly the confident-wrong-fix failure mode. More importantly, auto-approving defeats the point: the gate exists to make a human look. The script prints the listing and reads the id, and refuses to approve at all under `-y`.
+
+**Kept: a `--local-publish` escape hatch.** A brand-new package cannot use trusted publishing, because the trusted publisher is configured in the package's npm settings and those do not exist until the package does. So the first publish bootstraps by hand, with an interactive OTP and no provenance on that one version. Documented as first-publish-only rather than left as an undocumented fallback someone reaches for on a bad day.
+
+**Verified.** `npm stage` is present on the local npm 11.16.0. Preflight now checks for it and fails loudly if absent, because the failure mode otherwise is a release that completes and then strands a staged version nobody can approve. `release.sh --dry-run` walks the full preflight clean.
+
+**Three bugs found by walking the actual first-release command rather than a generic one.** All were invisible to `--dry-run` on a `patch` bump and would only have surfaced mid-release:
+
+1. **`major` was the wrong bump.** `package.json` already held `2.0.0` and npm only had `0.1.0/0.1.1/1.0.0`, so a `major` bump would have shipped `3.0.0` and skipped v2.0.0 entirely. The intended command is an explicit `2.0.0`.
+2. **An explicit same-version bump aborted the run.** `npm version 2.0.0 --allow-same-version` leaves `package.json` untouched, so `git commit` found nothing staged, exited non-zero, and `set -e` killed the release. Now detected with `git diff --cached --quiet` and the commit is skipped, tagging HEAD as-is. This is not an edge case — it is the shape of every first release of a package whose version was set by hand.
+3. **`--local-publish` pushed the tag before publishing**, so CI raced ahead and tried to stage a version that was not on the registry yet, with no trusted publisher configured — a guaranteed red run on the bootstrap release. Split `commit_tag_push` into `commit_and_tag` + `push_all` and, in local mode, publish between them. Paired with a new workflow guard that skips staging when the version is already published, the bootstrap tag push is now green and still cuts the GitHub release. That guard also covers the unrelated case of re-pushing a tag after a later step failed.
+
+**Lesson.** Two of the three options here were defensible, which is exactly when it pays to check whether a third exists. "Local publish or CI token" looked like a binary between control and provenance; it was only a binary because both options predated the mechanism that dissolves it. When a trade-off feels forced, check the date on the assumptions. Second lesson, cheaper to learn: a `--dry-run` that exercises a *different* code path from the one you will actually run is not verification. All three bugs above lived in the first-release path specifically.
+
+---
+
+### 2026-07-27 — Release automation, and testing the tarball instead of the source
+
+**Context.** v2.0.0 was verified but unpublishable in any repeatable way: publishing meant remembering a sequence of commands, and `npm test` proved nothing about what consumers would actually install. Took the release setup in `claude-code-profile-manager` as the reference shape.
+
+**What transferred, and what did not.** ccpm is a Go binary with an npm wrapper, so goreleaser, cosign signing, and SBOM generation are all irrelevant here. What did transfer is the shape of `scripts/release.sh`: preflight → plan → confirm → verify → tag → watch → confirm-landed, with `--dry-run`, `--stash`, and `-y`. That structure is package-type-agnostic; the steps inside it are not.
+
+**One deliberate divergence.** ccpm's script runs `npm publish` locally, because its npm package is a thin wrapper around binaries goreleaser already built. Copying that here would have been a downgrade: **npm provenance requires an OIDC token only CI can obtain**, so a local publish silently produces a tarball nobody can trace back to a commit. So `release.sh` never publishes. It pushes a tag, watches `.github/workflows/release.yml` do the publish, then polls the registry to confirm. The script says this in a comment at the top, because the natural instinct on a CI failure is to publish by hand and that would quietly drop provenance.
+
+**The gate that earns its keep: `scripts/smoke-test.sh`.** The reasoning is that unit tests cover the source tree, and every remaining failure mode lives in the gap between "tests pass" and "a consumer can use it" — `exports` maps, `files` globs, bundler output, type resolution. None of that is observable from `npm test`. So the smoke test packs the real tarball, installs it into a throwaway consumer, and asserts fifteen things there, including:
+
+- all three subpaths resolve in **both** ESM and CJS, checked by naming the expected exports so a rename reports which one broke
+- **types resolve under `moduleResolution: bundler`** via a probe that constructs the real API — a broken `exports.types` is invisible at runtime and breaks every consumer's editor
+- the bundle boundary holds, plus the **inverse** assertion that the server bundle *does* contain the signer (without it, deleting the signer entirely would make the boundary check pass)
+- gzipped size budgets, so an accidental dependency fails the build rather than quietly tripling what visitors download
+- a real ticket still signs with `content-type` and `content-length` bound in, run against the *packaged* artifact — a minifier mangling a crypto path is not hypothetical
+
+**Rejected: leaving those checks inline in CI.** They already existed as YAML `run:` blocks, which meant they could only be exercised by pushing a commit. Extracting them into one script makes the gate identical locally and in CI, and gives it a name to invoke: `npm run smoke`.
+
+**Verified.** Smoke test passes 15/15. `release.sh patch --dry-run --allow-dirty` walks the full preflight and stops before mutating.
+
+**Superseded within the session — see the entry above.** The first version of this used an `NPM_TOKEN` repo secret and `npm publish --provenance` in CI. The dry run correctly reported the secret was missing, which prompted the question that killed the approach: npm is deprecating the 2FA-bypass tokens that pattern depends on.
+
+**Also.** Rewrote the README around three Mermaid diagrams (the proxy-vs-direct problem, the upload sequence, the enforced package boundary) and added `docs/` — getting-started, aws-s3-setup, providers, api, architecture, recipes, troubleshooting. The AWS guide exists because "what do I actually need to connect a bucket?" is the first question every consumer has, and the honest answer is four values plus a CORS rule plus an IAM policy — which is more than a README section can carry.
+
+**Lesson.** A release script that publishes is easier to write than one that watches CI publish, and it is the wrong shape whenever provenance matters. The convenience and the guarantee are in direct tension; pick the guarantee, and write down why in the place where someone will be tempted to undo it.
+
+---
+
+### 2026-07-27 — v2.0.0: invert the architecture, presign on the server
+
+**Context.** `uplifty@1.0.0` was published as "a frontend file upload library" whose constructor accepted `accessKeyId` and `secretAccessKey` and instantiated an `S3Client` in browser code. That places long-lived AWS credentials in the public JavaScript bundle. The README also documented three methods that did not exist (`uploadFile`, `uploadMultiple`, `FileToUpload`), described `upload()` as single-file when the implementation took an array, and declared `getPresignedUrl()` on the provider interface without ever implementing it — `@aws-sdk/s3-request-presigner` was a dependency that was never imported.
+
+**Prior-art research before committing to a rewrite.** Checked the field first rather than assuming a gap:
+
+| Package                           | Downloads/month | Shape                                                             |
+| --------------------------------- | --------------- | ----------------------------------------------------------------- |
+| `filepond`                        | 1.14M           | Browser UI widget, no storage knowledge                           |
+| `uploadthing`                     | 634k            | SaaS + Next.js file router; presigned but paid and vendor-coupled |
+| `flydrive`                        | 225k            | Node-only server abstraction                                      |
+| `uppy`                            | 176k            | Browser UI + Companion; you write the presign endpoint            |
+| `@tweedegolf/storage-abstraction` | 22k             | Node-only, does have presigned upload URLs                        |
+| `@storagesdk/core`                | 3.3k            | New, Node-focused                                                 |
+| `smcloudstore`                    | 2.2k            | Stale, presigned GET only                                         |
+
+**Conclusion.** The space is crowded on the server half and crowded on the browser half, and empty at the seam. Every abstraction library is a Node-only "read/write objects" API; every browser library is storage-agnostic and expects a URL you produced yourself. Only UploadThing ships both halves, and it does so as a paid service. So the gap is real, but the framing "unified multi-cloud storage abstraction" is the low-value part — nobody actually migrates S3→Azure mid-product. The valuable part is not rewriting presign-plus-upload machinery in every project.
+
+**Decision.** Two halves joined by one contract:
+
+- `uplifty/server` mints an `UploadTicket` and holds credentials.
+- `uplifty` redeems a ticket and holds none.
+- `UploadTicket` is transport-neutral — `{ method, url, headers?, fields?, key, publicUrl?, expiresAt }` — so the browser never learns which provider it is talking to. This is the keystone: it is what lets Cloudflare Images (`POST` multipart) and Azure Blob (`PUT` with `x-ms-blob-type`) land later without touching client code.
+
+Subpath exports enforce the split physically, and CI greps the built browser bundle for `aws4_request` and `secretAccessKey` so a future refactor cannot quietly undo it.
+
+**Rejected: browser-client-only, with users supplying `getTicket`.** Smaller and tempting, but it fails the actual goal — reusing this across five projects means hand-writing SigV4 five times. It would also be a worse Uppy.
+
+**Rejected: `@aws-sdk/s3-request-presigner` as an optional peer dependency.** Battle-tested and zero signing bugs to own. Rejected because ~2 MB per consumer, weak edge-runtime support, and — decisively — the AWS SDK cannot sign Azure or GCS, so the planned providers would each need a hand-written signer anyway. The package would end up with two dependency stories and no coherent bundle claim.
+
+**Chose: hand-rolled SigV4 on WebCrypto.** ~150 lines. Zero dependencies, runs on Node 18+/Bun/Deno/Workers/Edge. Defensible because presigning is the narrow subset — offline canonical-string construction plus four chained HMACs, no network, no retry, no XML — and because AWS publishes vectors that make it verifiable rather than merely trusted.
+
+**Testing note worth keeping.** The first draft of `sigv4.test.ts` asserted a signing-key hex constant written from memory. It failed. The end-to-end AWS presigned-signature vector passed at the same time, which already proved the chain correct, and an independent `node:crypto` computation agreed with the implementation — so the constant was wrong, not the code. Replaced it with a differential test against `node:crypto` across four region/service combinations. **Lesson: a crypto test must assert against an external source; a constant you cannot cite is worth less than a second implementation you can run.**
+
+**Bugs fixed that were latent in 1.x, beyond the credential exposure:**
+
+- Generated keys had no unique component, so two users uploading `photo.jpg` silently overwrote each other. Keys now carry a UUID.
+- `maxConcurrentUploads` was configurable and never read; `Promise.all` fired everything at once. Now a real worker pool.
+- `UploadStatus.CANCELLED` existed in the enum with no cancellation anywhere. Now `AbortSignal` throughout.
+- Progress callbacks were wrapped in `setTimeout(…, 0)`, so a progress event could arrive after completion.
+- `tsconfig` declared no DOM lib while the entire public API was built on `File`.
+
+**Bug found in my own code during review.** The first `uploadAll` worker pool documented "stops starting new uploads on failure" but did not — `Promise.all` reports the first rejection while other workers keep pulling from the queue. Added a shared `aborted` flag, and a test asserting only one request is sent when the first file fails.
+
+**Scope deliberately deferred**, each now a tracked issue: GCS, Azure Blob, Cloudflare Images, Supabase native API, and multipart/resumable uploads. v2.0 ships S3-family only — one SigV4 signer already reaches AWS S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris and Supabase, which is eight backends for one implementation. Single presigned `PUT` caps at 5 GB, which covers images, documents and most video; multipart needs three server endpoints and a part queue, and was not worth doubling v2.0 to get.
+
+**Housekeeping.** `1.x` deprecated on npm with a message naming the credential exposure, since silently shipping a new major would leave pinned users unaware their keys are public.
+
+---
+
+## Format
+
+Each entry: date, what changed, **why**, alternatives considered, and anything that failed on the way. One entry per logically independent change. Cosmetic edits do not need one.
