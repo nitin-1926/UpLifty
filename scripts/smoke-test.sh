@@ -241,3 +241,103 @@ if (cd "$CONSUMER" && node -e '
 else
   fail "exports map points at files that are not in the tarball"
 fi
+
+step "Type resolution"
+# A broken exports.types map is invisible at runtime but breaks every
+# consumer's editor and `tsc`. Resolve it the way a bundler-mode consumer does.
+(
+  cd "$CONSUMER"
+  npm install --no-save typescript >/dev/null 2>&1
+  cat > tsconfig.json <<'JSON'
+{
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "target": "es2022",
+    "lib": ["es2022", "dom"],
+    "strict": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "skipLibCheck": true
+  },
+  "include": ["probe.ts"]
+}
+JSON
+  cat > probe.ts <<'TS'
+import { Uplifty, type UploadTicket, type UploadResult } from 'uplifty';
+import { S3, R2 } from 'uplifty/server';
+import { useUpload } from 'uplifty/react';
+
+const client: Uplifty = new Uplifty({ getTicket: '/api/upload' });
+const store = new S3({ accessKeyId: 'a', secretAccessKey: 'b', region: 'us-east-1', bucket: 'c' });
+const edge = R2({ accountId: 'a', accessKeyId: 'b', secretAccessKey: 'c', bucket: 'd' });
+
+export const check = async (file: File): Promise<UploadResult> => {
+  const ticket: UploadTicket = await store.createUploadTicket({
+    fileName: file.name,
+    contentType: file.type,
+    size: file.size,
+  });
+  void ticket.expiresAt;
+  void edge;
+  void useUpload;
+  return client.upload(file);
+};
+TS
+) >/dev/null 2>&1
+if (cd "$CONSUMER" && npx --no-install tsc -p tsconfig.json 2>&1); then
+  pass "types resolve for all three subpaths under moduleResolution: bundler"
+else
+  fail "type resolution (run tsc in the sandbox to see the errors)"
+fi
+
+step "Signing"
+# The packaged artifact must still sign correctly after bundling and minifying.
+# The exact signature bytes are pinned in the unit suite (which can inject a
+# fixed clock); what matters here is that the build did not mangle the algorithm
+# name, the credential scope, or the bound headers — all of which a minifier
+# touching a string table could plausibly break.
+SIGN_OUT="$(cd "$CONSUMER" && node --input-type=module -e "
+  import { S3 } from 'uplifty/server';
+  const s3 = new S3({
+    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    region: 'us-east-1',
+    bucket: 'demo',
+  });
+  const t = await s3.createUploadTicket({ fileName: 'a b.png', contentType: 'image/png', size: 12 });
+  const url = new URL(t.url);
+  const signed = url.searchParams.get('X-Amz-SignedHeaders') ?? '';
+  const problems = [];
+  if (t.method !== 'PUT') problems.push('method is ' + t.method);
+  if (url.searchParams.get('X-Amz-Algorithm') !== 'AWS4-HMAC-SHA256') {
+    problems.push('algorithm is ' + url.searchParams.get('X-Amz-Algorithm'));
+  }
+  if (!/^AKIAIOSFODNN7EXAMPLE\/[0-9]{8}\/us-east-1\/s3\/aws4_request$/.test(url.searchParams.get('X-Amz-Credential') ?? '')) {
+    problems.push('credential scope is ' + url.searchParams.get('X-Amz-Credential'));
+  }
+  if (url.searchParams.get('X-Amz-Expires') !== '900') problems.push('expires is ' + url.searchParams.get('X-Amz-Expires'));
+  if (!signed.includes('content-type')) problems.push('content-type not signed');
+  if (!signed.includes('content-length')) problems.push('content-length not signed');
+  // XHR refuses to set these; leaving them in ticket.headers would throw in the browser.
+  for (const h of ['host', 'content-length']) {
+    if (Object.keys(t.headers ?? {}).some(k => k.toLowerCase() === h)) problems.push(h + ' leaked into ticket.headers');
+  }
+  if (url.searchParams.get('X-Amz-Signature')?.length !== 64) problems.push('signature is not 64 hex chars');
+  if (!t.key.includes('.png')) problems.push('key lost its extension');
+  console.log(problems.length ? 'FAIL: ' + problems.join('; ') : 'OK');
+" 2>&1)"
+if [[ "$SIGN_OUT" == "OK" ]]; then
+  pass "ticket mints with content-type + content-length bound into the signature"
+else
+  fail "ticket shape: $SIGN_OUT"
+fi
+
+# ---------------------------------------------------------------------------
+step "Summary"
+if (( FAILED == 0 )); then
+  printf '  %s%d passed, 0 failed%s\n\n' "$C_GREEN" "$PASSED" "$C_RESET"
+  exit 0
+fi
+printf '  %s%d failed%s, %d passed\n\n' "$C_RED" "$FAILED" "$C_RESET" "$PASSED"
+exit 1
