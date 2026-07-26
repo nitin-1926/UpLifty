@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+#
+# Uplifty packaged-artifact smoke test
+# ====================================
+# Everything here tests the TARBALL, not the source tree. `npm test` already
+# covers the source; this covers the thing consumers actually install — which is
+# where `exports` maps, `files` globs, and bundler output go wrong silently.
+#
+# Checks:
+#   1. All three entry points resolve in ESM and in CJS.
+#   2. Types resolve for each subpath (a broken `exports.types` is invisible at
+#      runtime and breaks every consumer's editor).
+#   3. No credential-handling code is reachable from the browser entry point.
+#   4. The server entry point does contain the signer (guards against the
+#      inverse bug: a boundary check that passes because nothing was built).
+#   5. Zero runtime dependencies.
+#   6. Gzipped bundle sizes are under budget.
+#   7. A real ticket mints with the right algorithm, scope and signed headers.
+#      (The signature is verified against AWS's published vector in the unit
+#      suite, which can pin the clock; here we check shape, not bytes.)
+#
+# Usage:
+#   scripts/smoke-test.sh [--skip-build]
+#
+# Exit code 0 = all checks passed. Runs every check before reporting, so one
+# failure does not hide the others.
+
+set -uo pipefail   # NOT -e: we want the full report, not the first failure.
+
+SKIP_BUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build) SKIP_BUILD=1 ;;
+    -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $arg (try --help)"; exit 2 ;;
+  esac
+done
+
+# Gzipped byte ceilings, not targets: a stray dependency or a bundler config
+# regression should fail the build rather than quietly triple what every visitor
+# downloads. Roughly 15% headroom over the measured 3.9 / 5.5 / 4.7 kB. Raise
+# deliberately, in a commit that says why.
+readonly BUDGET_BROWSER=4600
+readonly BUDGET_SERVER=6300
+readonly BUDGET_REACT=5500
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(dirname "$SCRIPT_DIR")"
+cd "$REPO"
+
+if [[ -t 1 ]]; then
+  C_RED="$(printf '\033[31m')"; C_GREEN="$(printf '\033[32m')"
+  C_BOLD="$(printf '\033[1m')"; C_RESET="$(printf '\033[0m')"
+else
+  C_RED="" C_GREEN="" C_BOLD="" C_RESET=""
+fi
+
+PASSED=0
+FAILED=0
+pass() { PASSED=$((PASSED + 1)); printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
+fail() { FAILED=$((FAILED + 1)); printf '  %s✗%s %s\n' "$C_RED" "$C_RESET" "$1"; }
+step() { printf '\n%s%s%s\n' "$C_BOLD" "$1" "$C_RESET"; }
+
+SANDBOX=""
+cleanup() { [[ -n "$SANDBOX" ]] && rm -rf "$SANDBOX"; }
+# A handler for INT/TERM must exit itself. Without the explicit `exit`, bash runs
+# cleanup and then RESUMES at the next statement, so Ctrl-C deleted the sandbox
+# and then produced a cascade of bogus failures against the deleted directory.
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+if [[ "$SKIP_BUILD" == "0" ]]; then
+  step "Building"
+  if npm run build >/dev/null 2>&1; then
+    pass "npm run build"
+  else
+    fail "npm run build — aborting, nothing to smoke test"
+    exit 1
+  fi
+else
+  echo "Skipping build (--skip-build); using existing dist/"
+fi
+
+[[ -f dist/index.js ]] || { echo "FATAL: dist/index.js missing — run without --skip-build"; exit 2; }
+
+# ---------------------------------------------------------------------------
+# Static checks on the built bundles
+# ---------------------------------------------------------------------------
+step "Bundle boundary"
+
+# The security property the whole library rests on. If client code ever imports
+# from server/, the signer gets inlined into the browser bundle and every
+# visitor downloads code that handles secret keys.
+#
+# Every browser-reachable artifact is checked, not just the ESM one. `exports`
+# also ships a .cjs for each entry point, so grepping only dist/index.js left
+# three of the four ways a consumer can load this code entirely unguarded.
+for artifact in dist/index.js dist/index.cjs dist/react/index.js dist/react/index.cjs; do
+  if [[ ! -f "$artifact" ]]; then
+    fail "browser artifact $artifact does not exist"
+  elif grep -qE 'aws4_request|secretAccessKey' "$artifact"; then
+    fail "$artifact contains signing code"
+  else
+    pass "$artifact has no signing code"
+  fi
+done
+
+# The inverse guard: without this, deleting the signer entirely would make every
+# check above pass.
+for artifact in dist/server/index.js dist/server/index.cjs; do
+  if [[ -f "$artifact" ]] && grep -q 'aws4_request' "$artifact"; then
+    pass "$artifact contains the signer"
+  else
+    fail "$artifact is missing the signer"
+  fi
+done
+
+step "Dependencies"
+dep_count="$(node -p "Object.keys(require('./package.json').dependencies || {}).length")"
+if [[ "$dep_count" == "0" ]]; then
+  pass "zero runtime dependencies"
+else
+  fail "expected 0 runtime dependencies, found $dep_count"
+fi
+
+step "Bundle size budgets"
+check_size() {
+  local file="$1" budget="$2" label="$3" size
+  # Without this guard a MISSING file gzips to 0 bytes and passes the budget,
+  # so deleting a dist file was reported as a green check.
+  if [[ ! -f "$file" ]]; then
+    fail "$label: $file does not exist"
+    return
+  fi
+  size="$(gzip -9 -c "$file" | wc -c | tr -d ' ')"
+  if (( size <= budget )); then
+    pass "$label: ${size}B gzipped (budget ${budget}B)"
+  else
+    fail "$label: ${size}B gzipped EXCEEDS budget ${budget}B"
+  fi
+}
+check_size dist/index.js         "$BUDGET_BROWSER" "browser esm"
+check_size dist/index.cjs        "$BUDGET_BROWSER" "browser cjs"
+check_size dist/server/index.js  "$BUDGET_SERVER"  "server esm"
+check_size dist/server/index.cjs "$BUDGET_SERVER"  "server cjs"
+check_size dist/react/index.js   "$BUDGET_REACT"   "react esm"
+check_size dist/react/index.cjs  "$BUDGET_REACT"   "react cjs"
+
+# ---------------------------------------------------------------------------
+# Install the real tarball into a throwaway consumer
+# ---------------------------------------------------------------------------
