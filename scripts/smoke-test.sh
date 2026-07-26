@@ -152,3 +152,92 @@ check_size dist/react/index.cjs  "$BUDGET_REACT"   "react cjs"
 # ---------------------------------------------------------------------------
 # Install the real tarball into a throwaway consumer
 # ---------------------------------------------------------------------------
+step "Packaged install"
+SANDBOX="$(mktemp -d)"
+if ! npm pack --pack-destination "$SANDBOX" >/dev/null 2>&1; then
+  fail "npm pack"
+  echo; echo "$FAILED failed, $PASSED passed"; exit 1
+fi
+TARBALL="$(find "$SANDBOX" -name 'uplifty-*.tgz' | head -1)"
+pass "packed $(basename "$TARBALL")"
+
+CONSUMER="$SANDBOX/consumer"
+mkdir -p "$CONSUMER"
+(
+  cd "$CONSUMER"
+  npm init -y >/dev/null 2>&1
+  # React is an optional peer; install it so the ./react subpath can be loaded.
+  npm install "$TARBALL" react >/dev/null 2>&1
+) || { fail "npm install of the tarball"; echo; echo "$FAILED failed, $PASSED passed"; exit 1; }
+pass "installed into a clean consumer project"
+
+# The installed tree must not carry sources or tests — `files` should have
+# trimmed it to dist plus a few markdown files. A bloated tarball is a slow
+# install for everyone.
+if [[ -d "$CONSUMER/node_modules/uplifty/src" ]]; then
+  fail "the published package shipped src/ (check the \"files\" field)"
+else
+  pass "the published package ships no source"
+fi
+
+step "Entry points"
+if (cd "$CONSUMER" && node --input-type=module -e "
+  import { Uplifty, UpliftyError, isUpliftyError } from 'uplifty';
+  import { S3, R2, Supabase, MinIO } from 'uplifty/server';
+  const missing = Object.entries({ Uplifty, UpliftyError, isUpliftyError, S3, R2, Supabase, MinIO })
+    .filter(([, v]) => typeof v !== 'function')
+    .map(([k]) => k);
+  if (missing.length) { console.error('not exported:', missing.join(', ')); process.exit(1); }
+" 2>&1); then
+  pass "ESM: uplifty + uplifty/server"
+else
+  fail "ESM entry points"
+fi
+
+if (cd "$CONSUMER" && node --input-type=commonjs -e "
+  const { Uplifty } = require('uplifty');
+  const { S3, R2 } = require('uplifty/server');
+  if (typeof Uplifty !== 'function' || typeof S3 !== 'function' || typeof R2 !== 'function') process.exit(1);
+" 2>&1); then
+  pass "CJS: uplifty + uplifty/server"
+else
+  fail "CJS entry points"
+fi
+
+# ./react imports React, so it can only be loaded where React resolves.
+if (cd "$CONSUMER" && node --input-type=module -e "
+  import { useUpload } from 'uplifty/react';
+  if (typeof useUpload !== 'function') process.exit(1);
+" 2>&1); then
+  pass "ESM: uplifty/react"
+else
+  fail "uplifty/react entry point"
+fi
+
+step "Exports map integrity"
+# TypeScript falls through a broken `types` condition to the sibling .d.ts next
+# to the `import` target, so a wrong types path passed under bundler, node16 AND
+# nodenext. The only reliable check is that every file `exports` points at
+# actually exists in the INSTALLED tree — which also catches a `files` omission.
+if (cd "$CONSUMER" && node -e '
+  const fs = require("fs"), path = require("path");
+  const root = "node_modules/uplifty";
+  const pkg = require("./" + root + "/package.json");
+  const missing = [];
+  const walk = (value, trail) => {
+    if (typeof value === "string") {
+      if (value.startsWith("./") && !fs.existsSync(path.join(root, value))) missing.push(trail + " -> " + value);
+    } else if (value && typeof value === "object") {
+      for (const key of Object.keys(value)) walk(value[key], trail + "." + key);
+    }
+  };
+  walk(pkg.exports, "exports");
+  for (const field of ["main", "module", "types"]) {
+    if (pkg[field] && !fs.existsSync(path.join(root, pkg[field]))) missing.push(field + " -> " + pkg[field]);
+  }
+  if (missing.length) { console.error(missing.join("\n")); process.exit(1); }
+' 2>&1); then
+  pass "every exports/main/module/types target exists in the installed package"
+else
+  fail "exports map points at files that are not in the tarball"
+fi
