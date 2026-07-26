@@ -1,0 +1,90 @@
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+        branches: [main]
+
+# Nothing in CI needs to write. Without this the job inherits the repository
+# default, which on older repos is read/write for the whole token.
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    test:
+        name: Test on Node ${{ matrix.node }}
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                node: ['18', '20', '22']
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+              with:
+                  node-version: ${{ matrix.node }}
+                  cache: npm
+
+            - run: npm ci
+            - run: npm run typecheck
+            - run: npm run lint
+            - run: npm test
+
+    smoke:
+        name: Packaged artifact
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+              with:
+                  node-version: '22'
+                  cache: npm
+
+            - run: npm ci
+
+            # Everything that could go wrong between "tests pass" and "consumers
+            # can actually use it" lives in one script, so the gate is identical
+            # locally and in CI. It builds, packs, installs the tarball into a
+            # throwaway consumer, and asserts: the bundle boundary holds (no
+            # signing code in the browser entry point), zero runtime
+            # dependencies, gzipped sizes are under budget, all three subpaths
+            # resolve in ESM and CJS, types resolve, and a ticket still signs
+            # with content-type and content-length bound in.
+            - name: Smoke test the packaged artifact
+              run: npm run smoke
+
+    release-config:
+        name: Validate release config
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+            # Catch a broken release script at PR time rather than at tag time,
+            # when a mistake means a half-published version.
+            - name: Shell syntax
+              run: |
+                  bash -n scripts/release.sh
+                  bash -n scripts/smoke-test.sh
+
+            - name: Scripts are executable
+              run: |
+                  for f in scripts/release.sh scripts/smoke-test.sh; do
+                    [ -x "$f" ] || { echo "::error::$f is not executable (git update-index --chmod=+x $f)"; exit 1; }
+                  done
+
+            # release.sh derives the tag from package.json and release.yml
+            # refuses to publish when the two disagree. This just proves the
+            # field is readable and well-formed semver.
+            - name: package.json version is valid semver
+              run: |
+                  v="$(node -p "require('./package.json').version")"
+                  echo "version: $v"
+                  echo "$v" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+                    || { echo "::error::'$v' is not valid semver"; exit 1; }
