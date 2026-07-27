@@ -8,6 +8,20 @@ Newest entry first.
 
 ## Log
 
+### 2026-07-27 — `engines` was lying: Node 18 never worked
+
+**Context.** Post-release cross-validation. CI on `main` was red on two jobs, and the 2.0.0 approve had returned `201` without the version reaching the registry. Three separate problems, none of them the one being reported.
+
+**1. Node 18 was never supported.** The matrix ran `['18', '20', '22']`; 18 failed 36 of 121 tests with `crypto.randomUUID is unavailable` and `WebCrypto (globalThis.crypto.subtle) is unavailable`, while 20 and 22 passed clean. Node 18 keeps `globalThis.crypto` behind `--experimental-global-webcrypto` — it was only unflagged in Node 19. So `engines: >=18.0.0` was an outright false claim: npm would happily install onto a runtime where every signing path throws, and the error message told the user to upgrade to the exact version they were already on.
+
+**Chose: raise the floor to Node 20, not polyfill down to 18.** The alternative was importing `node:crypto`'s `webcrypto` as a fallback, but that means a Node-specific import inside code whose entire premise is running unchanged on Workers and Edge — it would trade a truthful `engines` field for a conditional-export maze. Node 18 reached end-of-life in April 2025; there is nothing to preserve. Added Node 24 to the matrix at the same time, since that is what users are actually on and nothing was testing it.
+
+**2. The scripts were committed non-executable.** `scripts/release.sh` and `scripts/smoke-test.sh` were mode `100644` in the index. The `chmod +x` in the setup docs only touches the working tree — git stores the bit itself, so a file already committed as 644 stays 644 and lands un-executable on the runner. Fixed with `git update-index --chmod=+x`, and the skill's docs now say so, because `chmod` alone reads as sufficient and isn't.
+
+**3. The run watcher inverted a success into a failure.** `wait_for_staged_release` matched the workflow run by `headSha` and broke on the first hit. Deleting and re-pushing a tag is the documented recovery, and it re-points the tag at the *same commit* — so a stale, already-failed run matched instantly, before ours was created. The previous release genuinely succeeded and the script reported it as failed. Now the run must also have been created after a timestamp stamped immediately before the tag push. Verified against the real runs: filtering from a stamp later than every existing run correctly returns nothing, which is what keeps the loop waiting instead of grabbing history.
+
+**Lesson.** All three shared one shape: a check that could not fail. The Node 18 job was in the matrix but its failure had never been treated as blocking; `chmod` was in the docs but never verified against the index; the run matcher was added specifically to stop watching the wrong run and still watched the wrong run. A gate is only a gate once you have watched it fail.
+
 ### 2026-07-27 — Ponytail audit: cut what was never load-bearing
 
 **Context.** A repo-wide simplicity pass, scoped to over-engineering only. Ten findings, all implemented. Every claim was verified by grep or `find` before acting — no cut on suspicion.
