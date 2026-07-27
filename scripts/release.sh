@@ -356,3 +356,250 @@ run_verification() {
     fatal "packaged smoke test FAILED — aborting. Debug with: scripts/smoke-test.sh"
   fi
 }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Commit, tag, push
+# ─────────────────────────────────────────────────────────────────────────────
+
+commit_and_tag() {
+  local tag="v$1"
+
+  step "Committing and tagging"
+
+  git add package.json package-lock.json
+  # An explicit version equal to the current one is a legitimate case — the very
+  # first release of a package whose version was set by hand. There is then
+  # nothing to commit, and `git commit` would exit non-zero and abort the run.
+  if git diff --cached --quiet; then
+    info "version is already $1 — nothing to commit, tagging HEAD as-is"
+  else
+    git commit -m "chore: release $tag"
+    ok "committed"
+  fi
+
+  git tag -a "$tag" -m "uplifty $tag"
+  ok "tagged $tag (local only so far)"
+}
+
+push_all() {
+  local tag="v$1"
+
+  step "Pushing"
+  # Both pushes carry an undo. Branch protection, or someone else pushing to
+  # main between the preflight fetch and now, would otherwise abort with a bare
+  # git error and a local commit plus tag that block every re-run.
+  if ! git push origin "$DEFAULT_BRANCH"; then
+    warn "undo with: git tag -d $tag && git reset --hard origin/$DEFAULT_BRANCH"
+    [[ "$LOCAL_PUBLISH" == "1" ]] && warn "NOTE: $NPM_PACKAGE@$1 is already live on npm; only the tag still needs pushing"
+    fatal "could not push $DEFAULT_BRANCH"
+  fi
+  ok "pushed $DEFAULT_BRANCH"
+  if ! git push origin "$tag"; then
+    warn "undo with: git tag -d $tag"
+    fatal "could not push $tag"
+  fi
+  ok "pushed $tag — CI takes over from here"
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Watch CI
+# ─────────────────────────────────────────────────────────────────────────────
+
+confirm_live() {
+  local new="$1"
+  info "polling the npm registry (timeout: ${RELEASE_WAIT_TIMEOUT}s)..."
+  local elapsed=0
+  while (( elapsed < RELEASE_WAIT_TIMEOUT )); do
+    if [[ "$(npm view "$NPM_PACKAGE@$new" version 2>/dev/null || true)" == "$new" ]]; then
+      echo
+      ok "npm confirms $NPM_PACKAGE@$new is live"
+      return 0
+    fi
+    sleep 10
+    elapsed=$((elapsed + 10))
+    printf '.'
+  done
+  echo
+  warn "timed out waiting for $NPM_PACKAGE@$new to appear on npm (the registry may just be catching up)"
+  return 1
+}
+
+# Bootstrap path only. A brand-new package cannot use trusted publishing,
+# because the trusted publisher lives in the package's npm settings and those do
+# not exist until the package does.
+publish_locally() {
+  local new="$1"
+
+  step "Publishing from this machine"
+  warn "no provenance on this version — provenance requires an OIDC token only CI can obtain"
+  info "npm will prompt for your 2FA code"
+
+  # Deliberately not backgrounded or piped: npm needs a TTY for the OTP prompt.
+  # --no-provenance is mandatory here: package.json sets publishConfig.provenance,
+  # which forces npm to demand a CI OIDC provider and abort with EUSAGE off a
+  # runner. Without this flag the whole --local-publish path cannot work at all.
+  npm publish --access public --no-provenance || fatal "npm publish failed"
+  ok "published $NPM_PACKAGE@$new"
+
+  confirm_live "$new" || true
+
+  step "Do this next, once"
+  info "Now that the package exists, switch off local publishing for good:"
+  info "  1. npmjs.com → $NPM_PACKAGE → Settings → Trusted Publisher"
+  info "     → GitHub Actions, repo $REPO_SLUG, workflow 'release.yml'"
+  info "     → Allowed actions: 'npm stage publish' ONLY"
+  info "  2. Settings → Publishing access → 'Require two-factor authentication and disallow tokens'"
+  info "Every release after that is just: npm run release <patch|minor|major>"
+}
+
+wait_for_staged_release() {
+  local new="$1"
+  local tag="v$new"
+
+  step "Waiting for the Release workflow"
+  info "the tag push triggers '$RELEASE_WORKFLOW', which stages the package via OIDC"
+
+  # Poll for the run belonging to THIS commit. A flat `--limit 1` returned the
+  # PREVIOUS release's run whenever GitHub had not created ours yet, so
+  # `gh run watch` exited 0 instantly and the script reported a success that had
+  # not happened.
+  local head_sha run_id=''
+  head_sha="$(git rev-parse HEAD)"
+  for _ in $(seq 1 30); do
+    run_id="$(gh run list --workflow="$RELEASE_WORKFLOW" --limit 10 \
+      --json databaseId,headSha --jq "[.[] | select(.headSha==\"$head_sha\")][0].databaseId" 2>/dev/null || true)"
+    [[ -n "$run_id" && "$run_id" != "null" ]] && break
+    sleep 5
+  done
+  if [[ -n "$run_id" && "$run_id" != "null" ]]; then
+    info "found workflow run $run_id — streaming..."
+    if ! gh run watch "$run_id" --exit-status; then
+      printf '\n%s  Recovery:%s\n' "$C_BOLD" "$C_RESET" >&2
+      printf '    gh run view %s --log-failed\n' "$run_id" >&2
+      printf '    git push --delete origin %s && git tag -d %s\n' "$tag" "$tag" >&2
+      printf '    npm stage list %s     # reject a partial stage: npm stage reject <id>\n' "$NPM_PACKAGE" >&2
+      printf '    # package.json on %s is ALREADY at %s - re-run with that exact version:\n' "$DEFAULT_BRANCH" "$new" >&2
+      printf '    npm run release %s\n' "$new" >&2
+      fatal "release workflow failed"
+    fi
+    ok "workflow succeeded — $NPM_PACKAGE@$new is STAGED, not yet installable"
+  else
+    warn "couldn't locate the workflow run via gh; check it manually before approving"
+    APPROVAL_PENDING=1
+  fi
+
+  step "Approve the staged version"
+  info "This is the 2FA gate. Nothing is installable until you approve it."
+  echo
+  npm stage list "$NPM_PACKAGE" 2>&1 || warn "could not list staged versions — run 'npm stage list $NPM_PACKAGE' yourself"
+  echo
+
+  # The stage id is read rather than parsed out of the listing above: `npm stage
+  # list` is a human-facing format, and guessing at it would break silently the
+  # first time npm reformats it.
+  if [[ "$ASSUME_YES" == "1" ]]; then
+    warn "-y given; not approving automatically — approval is a deliberate human step"
+    info "approve with: npm stage approve <stage-id>"
+    return 3
+  fi
+
+  printf '  %s?%s stage-id to approve (empty to skip and approve later): ' "$C_CYAN" "$C_RESET"
+  # `|| true` because a bare `read` returns 1 at EOF, and under `set -e` that
+  # killed the script silently right after the package was staged - leaving the
+  # user with no idea an approval was still owed.
+  local stage_id=''; read -r stage_id || true
+
+  if [[ -z "$stage_id" ]]; then
+    warn "skipped — $NPM_PACKAGE@$new is staged but NOT published"
+    info "approve later with: npm stage approve <stage-id>   (or on npmjs.com)"
+    info "discard it with:    npm stage reject <stage-id>"
+    return 3
+  fi
+
+  info "npm will prompt for your 2FA code"
+  npm stage approve "$stage_id" \
+    || fatal "approval failed — the version is still staged; retry 'npm stage approve $stage_id'"
+  ok "approved"
+
+  confirm_live "$new" || true
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main
+# ─────────────────────────────────────────────────────────────────────────────
+
+main() {
+  preflight
+
+  local cur new tag
+  cur="$(current_version)"
+  new="$(bump_semver "$cur" "$BUMP")"
+  tag="v$new"
+
+  step "Plan"
+  info "current version : $C_BOLD$cur$C_RESET"
+  info "bump            : $C_BOLD$BUMP$C_RESET"
+  info "new version     : $C_BOLD$C_GREEN$new$C_RESET"
+  info "tag             : $C_BOLD$tag$C_RESET"
+  info "skip tests      : $( [[ $SKIP_TESTS == 1 ]] && echo yes || echo no )"
+  info "dry run         : $( [[ $DRY_RUN    == 1 ]] && echo yes || echo no )"
+  if [[ "$LOCAL_PUBLISH" == "1" ]]; then
+    info "publishes via   : ${C_YELLOW}this machine, interactive 2FA, NO provenance${C_RESET}"
+  else
+    info "publishes via   : CI stages it (OIDC, provenance), you approve with 2FA"
+  fi
+
+  check_tag_unused "$tag"
+  check_version_unpublished "$new"
+  check_changelog "$new"
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    warn "dry run — stopping before any mutation"
+    exit 0
+  fi
+
+  confirm "proceed with release $tag?" || fatal "aborted by user"
+
+  step "Bumping version"
+  write_version "$new"
+  ok "wrote $new to package.json and package-lock.json"
+
+  run_verification
+  commit_and_tag "$new"
+
+  if [[ "$LOCAL_PUBLISH" == "1" ]]; then
+    # Publish BEFORE pushing the tag. The tag push triggers the Release
+    # workflow, which skips staging when the version is already on the registry
+    # — so doing it in this order turns what would be a guaranteed failed run
+    # into a green one that still cuts the GitHub release. It also means a
+    # failed publish leaves the tag local and trivially undoable.
+    publish_locally "$new"
+    push_all "$new"
+  else
+    push_all "$new"
+    # Exit code 3 means "staged, awaiting your approval" - a success for the
+    # script but emphatically not a release, so the closing banner differs.
+    # Printing "released" here was wrong on three separate paths.
+    local wait_status=0
+    wait_for_staged_release "$new" || wait_status=$?
+    if [[ $wait_status -eq 3 ]]; then
+      APPROVAL_PENDING=1
+    elif [[ $wait_status -ne 0 ]]; then
+      exit "$wait_status"
+    fi
+  fi
+
+  step "Done"
+  if [[ "$APPROVAL_PENDING" == "1" ]]; then
+    warn "uplifty $tag is tagged and STAGED — NOT installable until you approve it"
+    info "npm stage list $NPM_PACKAGE"
+    info "npm stage approve <stage-id>     # prompts for your 2FA code"
+    info "github : https://github.com/$REPO_SLUG/releases/tag/$tag"
+    return 0
+  fi
+  ok "uplifty $tag tagged and released"
+  info "github : https://github.com/$REPO_SLUG/releases/tag/$tag"
+  info "npm    : https://www.npmjs.com/package/$NPM_PACKAGE/v/$new"
+}
+
+main "$@"
