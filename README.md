@@ -97,7 +97,7 @@ flowchart TB
 npm install uplifty
 ```
 
-Zero runtime dependencies. Works in Node 18+, Bun, Deno, Cloudflare Workers, Vercel Edge, and every modern browser. React is an optional peer dependency, needed only for `uplifty/react`.
+Zero runtime dependencies. Works in Node 20+, Bun, Deno, Cloudflare Workers, Vercel Edge, and every modern browser. React is an optional peer dependency, needed only for `uplifty/react`.
 
 ## Quick start
 
@@ -232,7 +232,7 @@ A ticket is a capability: it authorises **one** upload, of **one** declared size
 | Runtime                    | Browser entry | Server entry             |
 | -------------------------- | ------------- | ------------------------ |
 | Modern browsers            | ✅            | —                        |
-| Node 18+                   | —             | ✅                       |
+| Node 20+                   | —             | ✅                       |
 | Bun / Deno                 | —             | ✅                       |
 | Cloudflare Workers         | —             | ✅                       |
 | Vercel / Netlify Edge      | —             | ✅                       |

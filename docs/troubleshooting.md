@@ -174,7 +174,7 @@ A setup bug. Thrown at construction when `getTicket` is missing on the client, o
 
 ## `crypto.randomUUID is not a function` / `crypto.subtle is undefined`
 
-The server module needs WebCrypto, which requires **Node 18+**. On older Node, upgrade. In a browser this appears when a non-secure origin is used — WebCrypto requires HTTPS or `localhost`. If you see it in the browser at all, something is importing `uplifty/server` into client code, which is a much bigger problem: **your credentials are in the browser bundle.** Find the import and rotate the keys.
+The server module needs WebCrypto as a global, which requires **Node 20+**. Node 18 keeps `globalThis.crypto` behind `--experimental-global-webcrypto`; it was only unflagged in Node 19, so Uplifty's signing paths throw there. Node 18 is also end-of-life — upgrade. In a browser this appears when a non-secure origin is used — WebCrypto requires HTTPS or `localhost`. If you see it in the browser at all, something is importing `uplifty/server` into client code, which is a much bigger problem: **your credentials are in the browser bundle.** Find the import and rotate the keys.
 
 ---
 

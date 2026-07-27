@@ -35,7 +35,7 @@ If your 1.x usage was only ever server-side, you were not exposed — but 2.0 is
 | No cancel, no retry, unused `maxConcurrentUploads` | `AbortSignal`, retry with backoff, working concurrency limit                           |
 | `getPresignedUrl()` declared but never implemented | Presigned URLs are the entire mechanism                                                |
 | Same filename overwrote existing objects           | Every generated key carries a UUID                                                     |
-| Node only, ESM only                                | Node 18+, Bun, Deno, Workers, Edge; ESM **and** CJS                                    |
+| Node only, ESM only                                | Node 20+, Bun, Deno, Workers, Edge; ESM **and** CJS                                    |
 
 ## Step-by-step
 

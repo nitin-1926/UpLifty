@@ -11,7 +11,7 @@ npm install
 npm run check   # typecheck + lint + tests
 ```
 
-Requires Node 18+.
+Requires Node 20+.
 
 | Command                 | Purpose                    |
 | ----------------------- | -------------------------- |

@@ -24,9 +24,11 @@ Complete redesign. 2.0 shares no API with 1.x — see [MIGRATION.md](./MIGRATION
 - `createDownloadUrl()` for reading from private buckets, and `deleteObject()`.
 - `UpliftyError` with stable machine-readable codes: `aborted`, `validation`, `ticket`, `upload`, `expired`, `config`.
 - CJS builds alongside ESM, and subpath exports so the server half can never be bundled into client code.
-- 121 tests, plus CI on Node 18/20/22.
+- 121 tests, plus CI on Node 20/22/24.
 
 ### Changed
+
+- **Minimum Node is 20.** `uplifty/server` needs `globalThis.crypto`, which Node 18 keeps behind `--experimental-global-webcrypto` and only unflagged in Node 19. Node 18 reached end-of-life in April 2025.
 
 - `upload()` now takes a single `File`; `uploadAll()` takes an array. 1.x's `upload()` took an array while its documentation described a single file.
 - Progress events are `{ loaded, total, percent }`. Status and errors are no longer folded into them.
