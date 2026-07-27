@@ -23,7 +23,23 @@ jobs:
                   node-version: '22'
                   registry-url: https://registry.npmjs.org
 
-            - run: npm ci
+            # `npm stage` landed in npm 11, and the Node 22 runner image still
+            # bundles npm 10.9 — so without this, staging fails with
+            # `Unknown command: "stage"`. Pin the major here rather than relying
+            # on whatever npm the Node image happens to ship, and assert the
+            # subcommand exists before the release depends on it.
+            - name: Install an npm that has `npm stage`
+              run: |
+                  npm install -g npm@^11
+                  npm --version
+                  npm stage --help >/dev/null 2>&1 \
+                    || { echo "::error::this npm has no 'stage' subcommand"; exit 1; }
+
+            # --ignore-scripts because this job holds `id-token: write`: a
+            # postinstall in any transitive devDependency could otherwise read
+            # ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN and mint an npm publish token.
+            # Nothing in this build needs install scripts.
+            - run: npm ci --ignore-scripts
 
             # npm versions are immutable. Publishing a tarball whose version
             # disagrees with its tag leaves a mismatch that cannot be corrected,
