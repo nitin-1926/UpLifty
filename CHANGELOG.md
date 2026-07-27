@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-07-27
+
+### Fixed
+
+- **Minimum Node is now 20, and `engines` says so.** 2.0.0 declared `>=18.0.0`, which was never true: `uplifty/server` needs `globalThis.crypto`, and Node 18 keeps it behind `--experimental-global-webcrypto` — it was only unflagged in Node 19. Installing 2.0.0 on Node 18 succeeded and then threw `crypto.randomUUID is unavailable` on the first `createUploadTicket()` call. Node 18 reached end-of-life in April 2025. The "requires Node 18+" text in the error messages and docs was wrong for the same reason and now reads Node 20+.
+- CI now runs on Node 20, 22 and 24. The Node 18 job had been failing 36 of 121 tests, which is what surfaced this.
+
 ## [2.0.0] - 2026-07-27
 
 Complete redesign. 2.0 shares no API with 1.x — see [MIGRATION.md](./MIGRATION.md).
@@ -24,11 +31,9 @@ Complete redesign. 2.0 shares no API with 1.x — see [MIGRATION.md](./MIGRATION
 - `createDownloadUrl()` for reading from private buckets, and `deleteObject()`.
 - `UpliftyError` with stable machine-readable codes: `aborted`, `validation`, `ticket`, `upload`, `expired`, `config`.
 - CJS builds alongside ESM, and subpath exports so the server half can never be bundled into client code.
-- 121 tests, plus CI on Node 20/22/24.
+- 121 tests, plus CI on Node 18/20/22.
 
 ### Changed
-
-- **Minimum Node is 20.** `uplifty/server` needs `globalThis.crypto`, which Node 18 keeps behind `--experimental-global-webcrypto` and only unflagged in Node 19. Node 18 reached end-of-life in April 2025.
 
 - `upload()` now takes a single `File`; `uploadAll()` takes an array. 1.x's `upload()` took an array while its documentation described a single file.
 - Progress events are `{ loaded, total, percent }`. Status and errors are no longer folded into them.
@@ -53,4 +58,5 @@ Complete redesign. 2.0 shares no API with 1.x — see [MIGRATION.md](./MIGRATION
 
 Deprecated. See the security note above.
 
+[2.0.1]: https://github.com/nitin-1926/UpLifty/releases/tag/v2.0.1
 [2.0.0]: https://github.com/nitin-1926/UpLifty/releases/tag/v2.0.0
