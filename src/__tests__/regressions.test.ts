@@ -66,3 +66,84 @@ describe('keys: filenames that are not ASCII', () => {
 		expect(() => assertSafeKey('a'.repeat(1024))).not.toThrow();
 	});
 });
+
+describe('sigv4: input validation', () => {
+	const base = { method: 'PUT' as const, host: 'h.example.com', path: '/k', region: 'us-east-1', ...credentials };
+
+	// Both range comparisons are false for NaN, so `Number(undefined)` sailed
+	// through and produced `X-Amz-Expires=NaN` plus a NaN `expiresAt`, which
+	// silently disabled every client-side expiry guard.
+	it('rejects NaN and non-integer lifetimes', async () => {
+		await expect(presign({ ...base, expiresIn: Number.NaN })).rejects.toThrow(/integer between 1 and 604800/);
+		await expect(presign({ ...base, expiresIn: 900.5 })).rejects.toThrow(/integer between 1 and 604800/);
+		await expect(presign({ ...base, expiresIn: 0 })).rejects.toThrow(/integer/);
+		await expect(presign({ ...base, expiresIn: 604801 })).rejects.toThrow(/integer/);
+	});
+
+	it('collapses internal whitespace in signed header values', async () => {
+		// SigV4 requires sequential spaces collapsed; providers do it when they
+		// recompute, so skipping it meant SignatureDoesNotMatch for an ordinary
+		// `text/plain;  charset=utf-8`.
+		const spaced = await presign({ ...base, expiresIn: 60, headers: { 'content-type': 'text/plain;  x=1' } });
+		const single = await presign({ ...base, expiresIn: 60, headers: { 'content-type': 'text/plain; x=1' } });
+		expect(new URL(spaced).searchParams.get('X-Amz-Signature')).toBe(
+			new URL(single).searchParams.get('X-Amz-Signature'),
+		);
+	});
+
+	it('dedupes header names that differ only by case', async () => {
+		const url = await presign({
+			...base,
+			expiresIn: 60,
+			headers: { 'Content-Type': 'a/b', 'content-type': 'a/b' },
+		});
+		expect(new URL(url).searchParams.get('X-Amz-SignedHeaders')).toBe('content-type;host');
+	});
+});
+
+describe('S3: constructor hardening', () => {
+	// `{ expiresIn: 900, ...options }` let an explicit `undefined` overwrite the
+	// default while `Required<>` claimed otherwise.
+	it('an explicit undefined does not defeat the defaults', async () => {
+		const instance = new S3({ ...credentials, region: 'us-east-1', bucket: 'my-bucket', expiresIn: undefined });
+		const ticket = await instance.createUploadTicket(png);
+		expect(new URL(ticket.url).searchParams.get('X-Amz-Expires')).toBe('900');
+		expect(Number.isFinite(ticket.expiresAt)).toBe(true);
+	});
+});
+
+describe('S3: ticket input is not trusted', () => {
+	const scoped = new S3({ ...credentials, region: 'us-east-1', bucket: 'my-bucket', prefix: 'users/42/' });
+
+	// The damaging misuse is spreading a request body into these options. A
+	// client-chosen `key` then overwrites another tenant's object.
+	it('refuses an explicit key outside the configured prefix', async () => {
+		await expect(scoped.createUploadTicket({ ...png, key: 'users/victim/avatar.png' })).rejects.toThrow(
+			/must start with the configured prefix/,
+		);
+	});
+
+	it('allows an explicit key inside the prefix', async () => {
+		const ticket = await scoped.createUploadTicket({ ...png, key: 'users/42/avatar.png' });
+		expect(ticket.key).toBe('users/42/avatar.png');
+	});
+
+	// Metadata names become header names verbatim: `;` splits the SignedHeaders
+	// list S3 parses, and CRLF lands inside a header name.
+	it('rejects metadata names that are not valid header tokens', async () => {
+		for (const bad of ['a;x-amz-acl', 'b\r\nX-Evil', 'user id', 'x:y']) {
+			await expect(s3.createUploadTicket({ ...png, metadata: { [bad]: 'v' } })).rejects.toThrow(
+				/not a valid HTTP header name/,
+			);
+		}
+	});
+
+	it('rejects control characters in metadata values and content types', async () => {
+		await expect(s3.createUploadTicket({ ...png, metadata: { ok: 'a\r\nb' } })).rejects.toThrow(
+			/must not contain control characters/,
+		);
+		await expect(s3.createUploadTicket({ ...png, contentType: 'image/png\nx-amz-acl:public-read' })).rejects.toThrow(
+			/contentType must not contain control characters/,
+		);
+	});
+});
