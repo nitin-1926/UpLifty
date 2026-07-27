@@ -147,3 +147,49 @@ describe('S3: ticket input is not trusted', () => {
 		);
 	});
 });
+
+describe('S3: URLs are encoded consistently', () => {
+	// The signed path was percent-encoded but the public URL was not, so a key
+	// containing `#` addressed a different object than the one signed.
+	it('percent-encodes the public URL the same way as the signed path', async () => {
+		const cdn = new S3({
+			...credentials,
+			region: 'us-east-1',
+			bucket: 'my-bucket',
+			publicUrl: 'https://cdn.example.com',
+		});
+		const ticket = await cdn.createUploadTicket({ ...png, key: 'a b#c.png' });
+		expect(ticket.publicUrl).toBe('https://cdn.example.com/a%20b%23c.png');
+	});
+
+	it('preserves a plain-http endpoint instead of rewriting it to https', async () => {
+		// Dropping the scheme broke every local MinIO setup with a TLS error
+		// that pointed nowhere near the cause.
+		const local = new S3({
+			...credentials,
+			region: 'us-east-1',
+			bucket: 'my-bucket',
+			endpoint: 'http://127.0.0.1:9000',
+			forcePathStyle: true,
+		});
+		const ticket = await local.createUploadTicket({ ...png, key: 'k.png' });
+		expect(ticket.url.startsWith('http://127.0.0.1:9000/')).toBe(true);
+		expect(ticket.publicUrl).toBe('http://127.0.0.1:9000/my-bucket/k.png');
+	});
+});
+
+describe('content-type allowlist is shared by both halves', () => {
+	// The client and server had byte-identical copies of this. If they drifted,
+	// a file would pass in the browser and be rejected by the server.
+	it('image/* still admits svg, which is script-bearing', () => {
+		expect(isContentTypeAllowed('image/svg+xml', ['image/*'])).toBe(true);
+	});
+
+	it('matches wildcards, exact types and casing consistently', () => {
+		expect(isContentTypeAllowed('image/webp', ['image/*'])).toBe(true);
+		expect(isContentTypeAllowed('video/mp4', ['image/*'])).toBe(false);
+		expect(isContentTypeAllowed('TEXT/PLAIN; charset=utf-8', ['text/plain'])).toBe(true);
+		expect(isContentTypeAllowed('image/png-evil', ['image/png'])).toBe(false);
+		expect(isContentTypeAllowed('anything/at-all', [])).toBe(true);
+	});
+});
