@@ -1,6 +1,6 @@
 /**
  * AWS Signature Version 4 query-string ("presigned URL") signing, implemented
- * against the WebCrypto API so it runs unchanged on Node 18+, Bun, Deno,
+ * against the WebCrypto API so it runs unchanged on Node 20+, Bun, Deno,
  * Cloudflare Workers and Vercel Edge.
  *
  * Scope is deliberately narrow. This signs URLs offline - it builds a canonical
@@ -25,7 +25,7 @@ const subtle = (): SubtleCrypto => {
 	if (!c?.subtle) {
 		throw new UpliftyError(
 			'config',
-			'WebCrypto (globalThis.crypto.subtle) is unavailable. Uplifty requires Node 18+, Bun, Deno, or an edge runtime.',
+			'WebCrypto (globalThis.crypto.subtle) is unavailable. Uplifty requires Node 20+, Bun, Deno, or an edge runtime.',
 		);
 	}
 	return c.subtle;

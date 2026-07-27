@@ -73,7 +73,7 @@ export const generateKey = (fileName: string, prefix = ''): string => {
 	if (typeof crypto === 'undefined' || typeof crypto.randomUUID !== 'function') {
 		throw new UpliftyError(
 			'config',
-			'crypto.randomUUID is unavailable. Uplifty needs Node 18+, Bun, Deno, or a secure browser context.',
+			'crypto.randomUUID is unavailable. Uplifty needs Node 20+, Bun, Deno, or a secure browser context.',
 		);
 	}
 	const normalizedPrefix = prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix;
