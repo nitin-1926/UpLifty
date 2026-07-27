@@ -18,10 +18,19 @@ jobs:
         steps:
             - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+            # NO `registry-url:` here, deliberately. Setting it makes setup-node
+            # write a temp .npmrc containing
+            #   //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
+            # point NPM_CONFIG_USERCONFIG at it, and export the placeholder
+            # NODE_AUTH_TOKEN=XXXXX-XXXXX-XXXXX-XXXXX. npm then sends that literal
+            # string and gets a 401 — the explicit token overrides the OIDC
+            # exchange that trusted publishing depends on. Provenance still signs
+            # (the OIDC token is fine), so the failure looks like a registry
+            # problem rather than a config one. registry.npmjs.org is the default
+            # anyway, so nothing is lost by omitting it.
             - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
               with:
                   node-version: '22'
-                  registry-url: https://registry.npmjs.org
 
             # `npm stage` landed in npm 11, and the Node 22 runner image still
             # bundles npm 10.9 — so without this, staging fails with
@@ -79,6 +88,19 @@ jobs:
             # No separate `npm run build` step: this does it, and so does
             # prepublishOnly, so a third build would just cost time.
             - run: npm run smoke
+
+            # Turns a confusing "E401 invalid token" into a message that names
+            # the cause. Any explicit _authToken in scope overrides the OIDC
+            # exchange, and the failure otherwise looks like a registry problem
+            # because provenance signs successfully first.
+            - name: Assert nothing is shadowing the OIDC exchange
+              run: |
+                  token="$(npm config get //registry.npmjs.org/:_authToken 2>/dev/null || true)"
+                  case "$token" in
+                    ''|undefined|null) echo "No explicit auth token configured — OIDC will be used." ;;
+                    *) echo "::error::An npm _authToken is configured; it overrides trusted publishing. Check for registry-url on setup-node, an NPM_TOKEN env var, or a committed .npmrc."
+                       exit 1 ;;
+                  esac
 
             # `stage publish`, not `publish`. This uploads the tarball to a
             # staging queue where NOBODY can install it, and defers the 2FA
