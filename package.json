@@ -1,6 +1,6 @@
 {
 	"name": "uplifty",
-	"version": "2.0.0",
+	"version": "2.0.1",
 	"description": "Direct-to-storage file uploads from the browser via presigned URLs. Zero dependencies, works with S3, Cloudflare R2, DigitalOcean Spaces, MinIO, Backblaze, Wasabi, Tigris and Supabase.",
 	"type": "module",
 	"sideEffects": false,
