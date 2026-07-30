@@ -8,6 +8,22 @@ Newest entry first.
 
 ## Log
 
+### 2026-07-30 — Two reviewers read the source and reached the same wrong conclusion
+
+**Context.** Two independent server-side integrators evaluated v2 within three days. Both concluded it could not upload bytes held on a server — that v2 had dropped v1's `.upload()`. One committed that conclusion to their repo history.
+
+**They were wrong, and it was our fault.** A ticket is a presigned PUT URL plus the headers it was signed with; nothing about it is browser-specific. Verified end-to-end against a capture server: mint a ticket, `fetch(ticket.url, { method, headers, body: bytes })`, done in four lines — the same count v1's `.upload()` took. Node's `fetch` sets `Content-Length` from a `Uint8Array` body, which is exactly why `content-length` is signed but deliberately absent from `ticket.headers`.
+
+When two competent evaluators read the code and independently reach the same wrong conclusion, that is a documentation defect, not a comprehension failure. Added `docs/server-side-uploads.md`, and — more importantly — put the explanation in the `@packageDocumentation` comment of `src/server/index.ts`, because both reviewers reached their conclusion by reading the source, not the docs. Fixing docs alone would have missed them both again.
+
+**The misleading row.** MIGRATION.md's removed-APIs table claimed `sanitizeFileName` and `generateKey` were exported from `uplifty/server`. They are not — `src/server/index.ts` says so explicitly, and the built module exports ten names, neither among them. That false row is the most likely thing that sent the second reviewer on the "API archaeology" they described. A migration guide that misdirects is worse than one that omits: it converts a lookup into a search. Corrected, and the removed-APIs table gained a row mapping v1 server-side `.upload()` to mint-and-redeem.
+
+**Every claim in the new doc was executed before it was written** — `Response.bytes()` availability, `Buffer instanceof Uint8Array`, the exact-`size` requirement, the explicit-key prefix guard, `maxSize` and `allowedContentTypes` firing at mint time, and the generated key shape. Eight assertions, eight verified. Writing a recipe from reading the source is how the wrong four lines get published.
+
+**The footgun is the real finding.** `size` must equal the exact byte length or the provider returns `SignatureDoesNotMatch` — a message that reads like a credentials fault and never is. Documenting a footgun is weaker than removing it, which reframed [#11](https://github.com/nitin-1926/UpLifty/issues/11) from a low-priority convenience into the fix that makes the trap unreachable: a `putObject()` that derives `size` from the body it is about to send. The reviewer's formulation is the one to keep — *a parameter that must equal something else is a parameter that will eventually not*. Also filed [#12](https://github.com/nitin-1926/UpLifty/issues/12) (make the error name its own cause) and [#13](https://github.com/nitin-1926/UpLifty/issues/13) (read-back helpers).
+
+**Lesson.** Same shape as the 2026-07-27 entry, one layer out: I filed #11 at `priority: low` reasoning that a four-line recipe beat a feature. The recipe conclusion was right and the priority was wrong, because I weighed the line count and not the number of ways those four lines can be written incorrectly.
+
 ### 2026-07-27 — `engines` was lying: Node 18 never worked
 
 **Context.** Post-release cross-validation. CI on `main` was red on two jobs, and the 2.0.0 approve had returned `201` without the version reaching the registry. Three separate problems, none of them the one being reported.
