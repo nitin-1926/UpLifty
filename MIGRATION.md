@@ -159,7 +159,8 @@ A `Network error during upload` with no HTTP status means this step was missed.
 | `uploadFile()`, `uploadMultiple()`                                                                  | Never existed in 1.x code despite being documented. Use `upload()` / `uploadAll()`.                                                            |
 | `S3StorageProvider`                                                                                 | `S3` from `uplifty/server`.                                                                                                                    |
 | `getConfig()`                                                                                       | Gone.                                                                                                                                          |
-| `generateUniqueId`, `sanitizeFileName`, `guessMimeType`, `getFileExtension`, `getDestinationFolder` | `sanitizeFileName` and `generateKey` are exported from `uplifty/server`; `guessContentType` from `uplifty`. The folder-routing helper is gone. |
+| `generateUniqueId`, `sanitizeFileName`, `guessMimeType`, `getFileExtension`, `getDestinationFolder` | Gone from the public surface. Key generation is internal — read `ticket.key` instead of predicting it. `guessContentType` is exported from `uplifty`. The folder-routing helper is gone. |
+| Server-side `.upload(file)` — you hold the bytes                                                    | Mint a ticket and redeem it with `fetch`. Four lines, and it keeps the key generation and validation. See **[server-side uploads](docs/server-side-uploads.md)**.                                     |
 
 ### Note on automatic folders
 
