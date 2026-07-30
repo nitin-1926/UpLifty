@@ -17,6 +17,7 @@ Direct-to-storage uploads: your server signs, the browser sends, the bytes never
 | **[API reference](api.md)**           | Every class, option, method, type, and error code.                   |
 | **[Architecture](architecture.md)**   | Why the package is split in two, and how SigV4 signing works here.   |
 | **[Recipes](recipes.md)**             | Multi-file, drag-and-drop, private files, image galleries, webhooks. |
+| **[Server-side uploads](server-side-uploads.md)** | Uploading bytes you already hold on the server — no browser involved. |
 | **[Troubleshooting](troubleshooting.md)** | Every error, and what actually causes it.                        |
 
 ## Elsewhere in the repo

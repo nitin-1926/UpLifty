@@ -5,6 +5,13 @@
  * runtimes - a Node server, an edge function, a route handler. Importing this
  * module into browser code would ship your storage keys to every visitor.
  *
+ * There is no `upload()` method here, and that is not the same as being unable
+ * to upload from a server. A ticket is a presigned PUT URL plus the headers it
+ * was signed with; any HTTP client that sends those headers verbatim can redeem
+ * one, including `fetch` on your own server. If you already hold the bytes, see
+ * docs/server-side-uploads.md - it is four lines, and `size` must be the exact
+ * byte length because `content-length` is bound into the signature.
+ *
  * @packageDocumentation
  */
 

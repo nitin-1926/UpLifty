@@ -217,6 +217,7 @@ Full configuration for each — including which credentials to generate and wher
 | **[API reference](docs/api.md)**                    | Every option, method, type, and error code.                                 |
 | **[Architecture](docs/architecture.md)**            | Why it is built this way, and how the signing actually works.               |
 | **[Recipes](docs/recipes.md)**                      | Image galleries, drag-and-drop, private files, post-upload processing.       |
+| **[Server-side uploads](docs/server-side-uploads.md)** | Uploading bytes you already hold on the server, without a browser.        |
 | **[Troubleshooting](docs/troubleshooting.md)**      | Every error this library throws, and what actually causes it.               |
 | **[Security model](SECURITY.md)**                   | Threat model, what a ticket does and does not authorise, reporting a bug.   |
 | **[Migrating from 1.x](MIGRATION.md)**              | What changed and why, plus the credential rotation you must do.             |
