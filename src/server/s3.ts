@@ -1,8 +1,8 @@
 import { UpliftyError } from '../errors';
 import type { UploadTicket } from '../types';
-import { isContentTypeAllowed } from '../mime';
 import { assertSafeKey, generateKey } from './keys';
 import { presign, uriEncode } from './sigv4';
+import { CONTROL_CHARS, validateUpload } from './validate';
 
 /** Headers a browser sets itself and refuses to let scripts override. */
 const BROWSER_CONTROLLED_HEADERS = new Set(['host', 'content-length']);
@@ -12,10 +12,6 @@ const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 
 /** RFC 7230 token characters - the only thing legal in an HTTP header name. */
 const HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
-
-/** Control characters, which must never reach a header value or a signed string. */
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 export interface S3Options {
 	accessKeyId: string;
@@ -192,21 +188,11 @@ export class S3 {
 	}
 
 	private validate(options: CreateUploadTicketOptions): void {
-		const { fileName, contentType, size, metadata } = options;
+		const { metadata } = options;
 		const { maxSize, allowedContentTypes } = this.options;
 
-		if (!fileName) {
-			throw new UpliftyError('validation', 'fileName is required');
-		}
-		if (!contentType) {
-			throw new UpliftyError('validation', 'contentType is required');
-		}
-		// contentType is signed and handed back for the client to set as a
-		// header. A newline in it splits the canonical-headers block and, in any
-		// lenient HTTP client, injects a header.
-		if (CONTROL_CHARS.test(contentType)) {
-			throw new UpliftyError('validation', 'contentType must not contain control characters');
-		}
+		validateUpload(options, { maxSize, allowedContentTypes });
+
 		for (const [name, value] of Object.entries(metadata ?? {})) {
 			// Metadata names become header names verbatim. Without this a `;`
 			// splits the SignedHeaders list and a CRLF lands inside a header name.
@@ -222,18 +208,6 @@ export class S3 {
 					`metadata value for "${name}" must not contain control characters`,
 				);
 			}
-		}
-		if (!Number.isInteger(size) || size < 0) {
-			throw new UpliftyError('validation', `size must be a non-negative integer, got ${size}`);
-		}
-		if (maxSize !== undefined && size > maxSize) {
-			throw new UpliftyError('validation', `File is ${size} bytes, which exceeds the ${maxSize} byte limit`);
-		}
-		if (!isContentTypeAllowed(contentType, allowedContentTypes)) {
-			throw new UpliftyError(
-				'validation',
-				`Content type "${contentType}" is not allowed. Permitted: ${allowedContentTypes?.join(', ')}`,
-			);
 		}
 	}
 
