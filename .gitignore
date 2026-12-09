@@ -21,3 +21,6 @@ coverage/
 .npmrc
 # Packed tarballs
 *.tgz
+
+# Ephemeral planning scratch; DEVLOG.md is the durable record
+tasks/
