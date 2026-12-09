@@ -18,6 +18,16 @@
 export { S3, type S3Options, type CreateUploadTicketOptions } from './s3';
 export { R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase } from './presets';
 
+// Providers that are not S3-compatible, so they do not go through the signer.
+// These mint over the network and are weaker than the S3 path: they do not bind
+// content type or size to the URL they hand out. The module docs say so in full -
+// read them before choosing one over `Supabase` or `R2`.
+export {
+	CloudflareImages,
+	type CloudflareImagesOptions,
+	type CreateImageTicketOptions,
+} from './cloudflare-images';
+
 // `presign`, `generateKey`, `sanitizeFileName`, `assertSafeKey` and
 // `isContentTypeAllowed` are deliberately NOT exported. They had no consumers -
 // every use, including the tests, imports the module directly - and each name
