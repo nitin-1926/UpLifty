@@ -38,11 +38,17 @@ done
 
 # Gzipped byte ceilings, not targets: a stray dependency or a bundler config
 # regression should fail the build rather than quietly triple what every visitor
-# downloads. Roughly 15% headroom over the measured 3.9 / 5.5 / 4.7 kB. Raise
-# deliberately, in a commit that says why.
+# downloads. Roughly 15% headroom over the measured sizes. Raise deliberately,
+# in a commit that says why.
+#
+# BUDGET_SERVER covers the whole server entry, which carries every provider -
+# so it overstates what any one consumer pays, and it grows with each provider
+# added. BUDGET_SHAKEN below is the number that actually matters: what an app
+# ships after its bundler drops the providers it never imported.
 readonly BUDGET_BROWSER=4600
-readonly BUDGET_SERVER=6300
+readonly BUDGET_SERVER=9200
 readonly BUDGET_REACT=5500
+readonly BUDGET_SHAKEN=4500
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$SCRIPT_DIR")"
@@ -331,6 +337,45 @@ if [[ "$SIGN_OUT" == "OK" ]]; then
   pass "ticket mints with content-type + content-length bound into the signature"
 else
   fail "ticket shape: $SIGN_OUT"
+fi
+
+# ---------------------------------------------------------------------------
+# Adding a provider grows the server entry for everyone who reads the file size,
+# but not for anyone who bundles: the adapters are independent classes and the
+# package sets `sideEffects: false`, so a consumer importing only `S3` should
+# ship none of Cloudflare Images or Supabase native. That is a promise worth a
+# test, because a single top-level side effect anywhere in the module graph
+# silently breaks it and nothing else here would notice.
+step "Tree-shaking"
+ESBUILD="$REPO/node_modules/.bin/esbuild"
+if [[ ! -x "$ESBUILD" ]]; then
+  fail "esbuild not found at $ESBUILD (it ships with tsup; run npm ci)"
+else
+  cat > "$CONSUMER/only-s3.mjs" <<'JS'
+import { S3 } from 'uplifty/server';
+console.log(typeof S3);
+JS
+  if (cd "$CONSUMER" && "$ESBUILD" only-s3.mjs --bundle --format=esm \
+        --platform=neutral --minify --outfile=shaken.js) >/dev/null 2>&1; then
+    LEAKED=""
+    for marker in imagedelivery.net api.cloudflare.com 'object/upload/sign'; do
+      grep -qF "$marker" "$CONSUMER/shaken.js" && LEAKED="$LEAKED $marker"
+    done
+    if [[ -n "$LEAKED" ]]; then
+      fail "an S3-only bundle still carries:$LEAKED — a side effect is defeating tree-shaking"
+    else
+      pass "S3-only bundle drops every non-S3 provider"
+    fi
+
+    SHAKEN_SIZE="$(gzip -c "$CONSUMER/shaken.js" | wc -c | tr -d ' ')"
+    if (( SHAKEN_SIZE <= BUDGET_SHAKEN )); then
+      pass "S3-only bundle: ${SHAKEN_SIZE}B gzipped (budget ${BUDGET_SHAKEN}B)"
+    else
+      fail "S3-only bundle: ${SHAKEN_SIZE}B gzipped EXCEEDS budget ${BUDGET_SHAKEN}B"
+    fi
+  else
+    fail "esbuild could not bundle an S3-only consumer"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
