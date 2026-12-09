@@ -370,3 +370,83 @@ describe('uploadAll', () => {
 		expect(FakeXHR.sent).toHaveLength(1);
 	});
 });
+
+describe('multipart POST tickets', () => {
+	const postTicket = (overrides: Partial<UploadTicket> = {}): UploadTicket =>
+		ticketFor('img-id', {
+			method: 'POST',
+			url: 'https://upload.imagedelivery.net/hash/img-id',
+			headers: undefined,
+			fields: { requireSignedURLs: 'true', metadata: '{"userId":"u1"}' },
+			...overrides,
+		});
+
+	const resolver = (ticket: UploadTicket) => ({ getTicket: async () => ticket });
+
+	it('sends a FormData body with the fields before the file', async () => {
+		const client = new Uplifty(resolver(postTicket()));
+		await client.upload(makeFile('cat.png', 10));
+
+		expect(FakeXHR.sent[0].method).toBe('POST');
+		const body = FakeXHR.sent[0].body as FormData;
+		expect(body).toBeInstanceOf(FormData);
+		// Order is load-bearing: the file must be the last part.
+		expect([...body.keys()]).toEqual(['requireSignedURLs', 'metadata', 'file']);
+		expect(body.get('metadata')).toBe('{"userId":"u1"}');
+	});
+
+	it('names the file part `file` by default and honours fileField', async () => {
+		const client = new Uplifty(resolver(postTicket({ fileField: 'blob' })));
+		await client.upload(makeFile('cat.png', 10));
+
+		const body = FakeXHR.sent[0].body as FormData;
+		expect(body.get('blob')).toBeInstanceOf(File);
+		expect((body.get('blob') as File).name).toBe('cat.png');
+	});
+
+	it('never sets content-type on a multipart POST, so the boundary survives', async () => {
+		// A hand-rolled ticket server could easily include it. If we forwarded it,
+		// the browser would omit the boundary and the provider would 400.
+		const client = new Uplifty(resolver(postTicket({ headers: { 'content-type': 'image/png' } })));
+		await client.upload(makeFile('cat.png', 10));
+
+		expect(Object.keys(FakeXHR.sent[0].headers)).not.toContain('content-type');
+	});
+
+	it('still sends a raw body for PUT tickets', async () => {
+		const client = new Uplifty(resolver(ticketFor('uploads/cat.png')));
+		await client.upload(makeFile('cat.png', 10));
+
+		expect(FakeXHR.sent[0].body).toBeInstanceOf(File);
+		expect(FakeXHR.sent[0].headers['content-type']).toBe('image/png');
+	});
+});
+
+describe('single-use tickets', () => {
+	it('mints a fresh ticket after a network blip instead of replaying a spent URL', async () => {
+		const getTicket = vi.fn(async () => ({
+			...ticketFor('img-id', { method: 'POST', singleUse: true, headers: undefined }),
+			url: `https://upload.imagedelivery.net/hash/${getTicket.mock.calls.length}`,
+		}));
+		// First attempt dies in transport, so we cannot know whether the provider
+		// consumed the URL. A one-shot URL must be assumed spent either way.
+		FakeXHR.scenarios = [{ fail: 'error' }, { status: 200 }];
+
+		const client = new Uplifty({ getTicket, retryDelay: 0 });
+		await client.upload(makeFile('cat.png', 10));
+
+		expect(getTicket).toHaveBeenCalledTimes(2);
+		expect(FakeXHR.sent[0].url).not.toBe(FakeXHR.sent[1].url);
+	});
+
+	it('reuses a replayable ticket across the same blip', async () => {
+		const getTicket = vi.fn(async () => ticketFor('uploads/cat.png'));
+		FakeXHR.scenarios = [{ fail: 'error' }, { status: 200 }];
+
+		const client = new Uplifty({ getTicket, retryDelay: 0 });
+		await client.upload(makeFile('cat.png', 10));
+
+		expect(getTicket).toHaveBeenCalledTimes(1);
+		expect(FakeXHR.sent[0].url).toBe(FakeXHR.sent[1].url);
+	});
+});

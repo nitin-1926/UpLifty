@@ -8,6 +8,8 @@ If you fetched an image from an API, rendered a PDF, or pulled bytes off a queue
 
 A ticket is a presigned `PUT` URL plus the exact headers that URL was signed with. Nothing about it is browser-specific — the browser is the *intended* redeemer, not the only possible one. Any HTTP client that can send those headers verbatim can redeem a ticket, including `fetch` on your server.
 
+> This page covers `PUT` tickets, which is what every S3-compatible provider issues — `S3` and all eight presets. [Cloudflare Images](providers.md#cloudflare-images) issues `method: 'POST'` tickets instead, whose body is `multipart/form-data` built from `ticket.fields` plus the file under `ticket.fileField`; the four-line recipe below does not apply to those. Check `ticket.method` if your code handles both.
+
 ```ts
 {
   method: 'PUT',
