@@ -4,6 +4,31 @@ All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-09
+
+### Added
+
+- **`CloudflareImages`** — Cloudflare Images via Direct Creator Upload. A different product from R2: Cloudflare stores, transforms and serves the image, and there is no bucket. Mints one-shot upload URLs, builds `imagedelivery.net` URLs from an account hash and variant, and deletes by image id.
+- **`SupabaseStorage`** — Supabase Storage through its native REST API rather than its S3-compatible endpoint. Adds what the S3 endpoint cannot do: row-level security evaluated per request, and image transformations (`width`, `height`, `resize`, `format`, `quality`) on signed download URLs. The `Supabase` preset remains the right default.
+- **Multipart `POST` tickets.** `UploadTicket.method` is now `'PUT' | 'POST'`, with `fields` and `fileField` for the form parts. The browser client builds the `FormData` itself, sending fields before the file and leaving `content-type` to the browser so the multipart boundary survives. This is what Cloudflare Images needs, and what an S3 POST policy will need.
+- **`UploadTicket.singleUse`.** Marks a URL that any attempt spends. The client previously reused a ticket across retries unless the error indicted it, which for a one-shot URL meant replaying a consumed URL after a network blip and failing for a second, unrelated reason. A `singleUse` ticket is now discarded after any failed attempt and the retry mints a fresh one.
+- **Live integration suite.** `npm run s3:up && npm run test:integration` runs a round trip against a real S3-compatible server in Docker: bytes are read back and compared, and a body that disagrees with the signed `content-length` or `content-type` is confirmed to be refused. That last part is the library's central security claim, and until now nothing verified it against a real server — the unit tests can only check that the signer agrees with itself. Runs in CI on every push.
+- `smoke` now asserts that a consumer importing only `S3` tree-shakes every other provider away, and budgets that bundle separately. The server entry file necessarily grows with each provider; what a consumer ships does not, and that is the number worth guarding.
+
+### Changed
+
+- Shared upload validation moved into one place, so `maxSize`, `allowedContentTypes`, and the `size`/`contentType` checks behave and read identically across all three adapters.
+
+### Notes
+
+Both new adapters are weaker than the S3 path in one specific way, and the docs say so rather than implying parity: neither provider's API can bind `content-type` or `content-length` to the URL it issues, so `maxSize` and `allowedContentTypes` are enforced only at mint time and the provider's own bucket limits become the real ceiling. Both also reach the network when minting, so `createUploadTicket()` can fail for transport reasons. See [Non-S3 providers](docs/providers.md#non-s3-providers).
+
+**`SupabaseStorage` is verified end-to-end against a real `supabase/storage-api` 1.106.1** — mint, redeem, byte-for-byte read-back, signed transform URL, delete. Doing so found three defects that its stubbed tests could not: sending `content-type` on the signing request drew a `415` from Fastify before the route ran and would have failed every upload; a bad key reported `code: 'upload'` because Supabase wraps auth failures in a wire-level `400`; and `deleteObject()` threw for an already-deleted object for the same reason. All three are fixed, and the real response envelopes are now regression tests.
+
+**`CloudflareImages` has not been run against a live Cloudflare account.** It was built from Cloudflare's documented contract, and its `multipart/form-data` encoding of the mint request is the specific thing their docs are self-contradictory about. Treat the first integration as a test.
+
+**A 2.0.x browser client cannot redeem a `POST` ticket.** `fields`, `fileField` and the `FormData` body arrived in 2.1.0, and an older client would send the raw bytes with a `POST` and no boundary. If your server mints Cloudflare Images tickets, the browser half must be 2.1.0 or newer. Mixing an older client with a newer server is safe for every other provider, since their tickets are unchanged `PUT`s.
+
 ## [2.0.2] - 2026-12-09
 
 Documentation only. No runtime code changed.

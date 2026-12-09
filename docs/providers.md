@@ -30,6 +30,13 @@ Switching providers is a server-side configuration change. The browser half neve
 | Tigris (Fly.io)       | `Tigris`     | `fly storage create`                             | Globally distributed                   |
 | Supabase Storage      | `Supabase`   | Project Settings → Storage → S3 access keys      | Sits beside your Postgres              |
 
+Two providers are reached through their own API rather than an S3-compatible one, so they are classes rather than presets, and they are weaker in one specific way. Read [Non-S3 providers](#non-s3-providers) before picking either.
+
+| Provider             | Class              | Credentials come from                   | Why you would |
+| -------------------- | ------------------ | --------------------------------------- | ------------- |
+| Cloudflare Images    | `CloudflareImages` | API token with Images Write             | Transforms and variants built in |
+| Supabase (native)    | `SupabaseStorage`  | Project Settings → API → service_role   | RLS per request, image transforms |
+
 ---
 
 ## AWS S3
@@ -240,6 +247,94 @@ const storage = Supabase({
 
 ---
 
+## Non-S3 providers
+
+Everything above signs a request locally with SigV4 and binds `content-type` and `content-length` into the signature. That is the property that makes a ticket safe to hand to a browser: a ticket issued for a 2 MB PNG cannot be redeemed for a 5 GB binary.
+
+The two adapters below cannot do that, because the APIs they talk to have no equivalent. Both still check `maxSize` and `allowedContentTypes` before handing out a URL, but the URL itself does not carry those limits. **Configure the provider's own limits — they become your real enforcement.**
+
+Both also reach the network when minting a ticket, so `createUploadTicket()` can fail for transport reasons, not only validation ones.
+
+> **Verification status differs between the two, so treat them differently.**
+>
+> `SupabaseStorage` has been run end-to-end against a real `supabase/storage-api` 1.106.1: mint, redeem, byte-for-byte read-back, a signed transform URL, and delete. Three defects were found that way, none of which its stubbed tests could see — see below.
+>
+> `CloudflareImages` has **not** been run against a live Cloudflare account. It was built from Cloudflare's documented contract and its tests stub `fetch`, which proves the request is *shaped* as intended, not that Cloudflare accepts it. Treat your first integration as a test, and expect the mint-request encoding to be the thing that needs adjusting.
+>
+> The S3 path is verified against a live server on every CI run.
+
+### Cloudflare Images
+
+A different product from R2. Cloudflare stores, transforms and serves the image; you never manage a bucket.
+
+```ts
+import { CloudflareImages } from 'uplifty/server';
+
+const images = new CloudflareImages({
+	accountId: process.env.CF_ACCOUNT_ID!,
+	apiToken: process.env.CF_IMAGES_TOKEN!,
+	accountHash: process.env.CF_ACCOUNT_HASH!, // for delivery URLs
+	variant: 'public',
+});
+
+const ticket = await images.createUploadTicket({
+	fileName: 'avatar.png',
+	contentType: 'image/png',
+	size: file.size,
+	metadata: { userId: 'u_123' }, // never shown to end users
+});
+// ticket.publicUrl → https://imagedelivery.net/<hash>/<id>/public
+```
+
+The browser half is unchanged — `Uplifty` redeems this ticket like any other. It is a `multipart/form-data` POST rather than a PUT, which the client handles from the ticket.
+
+Things that will bite:
+
+- **The upload URL is one-shot.** Any attempt spends it, successful or not. A retry therefore mints a new ticket and lands under a **different image id**, leaving a draft record behind. Clean those up if you care.
+- **`accountHash` is not your account id.** Without it, tickets carry no `publicUrl`, because a guessed delivery URL would 404.
+- **Ticket lifetime is 2 minutes to 6 hours**, Cloudflare's own bounds, defaulting to 30 minutes. Outside that range `createUploadTicket()` throws rather than silently clamping, because a clamped `expiresAt` would be a lie the client then trusts.
+- **Limits are Cloudflare's**: 10 MB per image, 100 megapixels, 1024 bytes of metadata, images only.
+- A custom `id` cannot be made private with signed URL tokens.
+- The mint request is sent as `multipart/form-data`, matching Cloudflare's primary documented example. Their docs show `expiry` passed via `--data` (JSON) in the same breath as `--form` for the other fields, which cannot both be one request; **the multipart encoding is unverified against the live API.**
+
+### Supabase, native API
+
+Prefer the `Supabase` preset above. Reach for this only for what the S3 endpoint cannot do: row-level security evaluated per request, and image transformations on signed download URLs.
+
+```ts
+import { SupabaseStorage } from 'uplifty/server';
+
+const storage = new SupabaseStorage({
+	projectRef: 'abcdefghijklmnop',
+	serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY!,
+	bucket: 'media',
+	prefix: 'uploads',
+});
+
+const ticket = await storage.createUploadTicket({
+	fileName: 'photo.jpg',
+	contentType: 'image/jpeg',
+	size: file.size,
+});
+
+// Transformations, which the S3 endpoint cannot do:
+const url = await storage.createDownloadUrl('uploads/photo.jpg', {
+	expiresIn: 300,
+	transform: { width: 400, resize: 'cover', quality: 80 },
+});
+```
+
+Things that will bite:
+
+- **The upload token binds neither type nor size.** Its payload is `{ owner, url, upsert, scope }` and nothing else. This is measured, not inferred: a ticket minted for a 10-byte `image/png` accepted 9000 bytes of `text/html` with a `200`. Set the bucket's file-size limit and allowed MIME types in the Supabase dashboard; those are what actually hold.
+- **You do not choose the lifetime.** The signing route ignores a requested duration and uses the storage server's `UPLOAD_SIGNED_URL_EXPIRATION_TIME` (60 seconds by default). `createUploadTicket()` therefore takes no `expiresIn`, and reads the real expiry back out of the issued token. Keep `getTicket` cheap — the client will refetch often.
+- **`serviceRoleKey` bypasses RLS entirely.** To have RLS apply, construct a per-request instance with that user's JWT in its place.
+- `createDownloadUrl` *does* honour a per-request `expiresIn`. Only uploads do not.
+- Supabase's published response schema for the signing route still shows the older `/object/sign/upload/...` path; the server returns `/object/upload/sign/...`. This adapter builds the URL from the token, so neither affects you.
+- The signing request sends no `content-type`, because the route has no body and Fastify answers `415` for a media type it has no parser for. The bucket's allowed-MIME-types check therefore happens when the bytes arrive; use this adapter's own `allowedContentTypes` if you want it at mint time.
+- A bearer service-role token is sufficient on self-hosted storage-api; whether the **hosted** gateway additionally wants an `apikey` header is unverified. If signing fails with a key you know is correct, that is the first thing to try.
+- **Supabase answers `400` for failures that are not bad requests**, putting the real status in the body as a string: `400 {"statusCode":"403",…}` for an auth failure, `400 {"statusCode":"404","code":"NoSuchKey"}` for a missing object. This adapter reads the body, so `err.status` is the status Supabase *meant* — 403 or 404, not 400 — and a bad key raises `code: 'config'` rather than looking like a server fault.
+
 ## Anything else S3-compatible
 
 If a provider speaks the S3 API, use the `S3` class directly:
@@ -264,6 +359,8 @@ const storage = new S3({
 - **Files served back to users often** → R2 or Wasabi (no egress fees)
 - **Already on AWS** → S3, with an IAM role rather than an access key
 - **Already on Supabase** → Supabase Storage, one fewer vendor
+- **Images needing resize or format conversion on delivery** → Cloudflare Images, or Supabase's native adapter
+- **Per-user access rules enforced by the database** → Supabase native, with a user JWT
 - **Cheapest cold storage** → Backblaze B2
 - **Local development and CI** → MinIO in a container
 - **Fly.io app** → Tigris
