@@ -55,7 +55,10 @@
 		"check": "npm run typecheck && npm run lint && npm run test",
 		"smoke": "bash scripts/smoke-test.sh",
 		"release": "bash scripts/release.sh",
-		"prepublishOnly": "npm run check && npm run build"
+		"prepublishOnly": "npm run check && npm run build",
+		"test:integration": "vitest run --config vitest.integration.config.ts",
+		"s3:up": "bash scripts/s3-server.sh up",
+		"s3:down": "bash scripts/s3-server.sh down"
 	},
 	"keywords": [
 		"upload",
