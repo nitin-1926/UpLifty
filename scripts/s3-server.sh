@@ -21,7 +21,10 @@ readonly PORT="${UPLIFTY_IT_PORT:-8333}"
 readonly KEY=uplifty
 readonly SECRET=uplifty-secret
 readonly BUCKET=uplifty-test
-readonly IMAGE="${UPLIFTY_IT_IMAGE:-chrislusf/seaweedfs:latest}"
+# Pinned, not `latest`: 4.50 is the version the round trip was verified against,
+# and an integration suite that silently follows a moving tag turns an upstream
+# change into a failure in our own code.
+readonly IMAGE="${UPLIFTY_IT_IMAGE:-chrislusf/seaweedfs:4.50}"
 
 case "${1:-up}" in
   down) docker rm -f "$NAME" >/dev/null 2>&1 || true; echo "removed $NAME"; exit 0 ;;
@@ -47,8 +50,11 @@ docker run -d --name "$NAME" -p "$PORT:8333" -v "$CONFIG:/etc/s3.json:ro" \
   "$IMAGE" server -s3 -s3.port=8333 -s3.config=/etc/s3.json -dir=/data >/dev/null
 
 # Poll instead of sleeping: a cold start pulls an image, so the readiness delay
-# is not a constant. An unsigned request answering 403 proves two things at
-# once - the port is listening and the server is enforcing auth.
+# is not a constant. An unsigned request answering 403 proves the port is
+# listening and the server is enforcing auth - but NOT that it can serve
+# objects yet, since the filer finishes coming up afterwards. Real readiness is
+# proven by the suite's own retrying signed bucket PUT; this loop only waits for
+# something to answer, so the suite does not start against a closed port.
 ready=0
 for _ in $(seq 1 60); do
   code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" 2>/dev/null || true)"

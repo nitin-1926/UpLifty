@@ -64,6 +64,41 @@ jobs:
             - name: Smoke test the packaged artifact
               run: npm run smoke
 
+    integration:
+        name: Live S3 round trip
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+            - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+              with:
+                  node-version: '22'
+                  cache: npm
+
+            - run: npm ci
+
+            # The unit suite proves the signer is self-consistent. It cannot
+            # prove a real server accepts what it produces, and a signer can be
+            # wrong in a way that every unit test agrees with. This job uploads
+            # to a live S3-compatible server, reads the bytes back, and checks
+            # that a body which disagrees with the signed content-length or
+            # content-type is refused - the library's central security claim,
+            # which nothing local can verify.
+            - name: Start an S3-compatible server
+              run: npm run s3:up
+
+            - name: Round trip against it
+              run: npm run test:integration
+              env:
+                  UPLIFTY_IT_ENDPOINT: http://127.0.0.1:8333
+                  UPLIFTY_IT_KEY: uplifty
+                  UPLIFTY_IT_SECRET: uplifty-secret
+                  UPLIFTY_IT_BUCKET: uplifty-test
+
+            - name: Server logs
+              if: failure()
+              run: docker logs uplifty-it-s3
+
     release-config:
         name: Validate release config
         runs-on: ubuntu-latest
@@ -76,10 +111,11 @@ jobs:
               run: |
                   bash -n scripts/release.sh
                   bash -n scripts/smoke-test.sh
+                  bash -n scripts/s3-server.sh
 
             - name: Scripts are executable
               run: |
-                  for f in scripts/release.sh scripts/smoke-test.sh; do
+                  for f in scripts/release.sh scripts/smoke-test.sh scripts/s3-server.sh; do
                     [ -x "$f" ] || { echo "::error::$f is not executable (git update-index --chmod=+x $f)"; exit 1; }
                   done
 
