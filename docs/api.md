@@ -171,6 +171,72 @@ Supabase({ projectRef, region, accessKeyId, secretAccessKey, bucket });
 
 Every preset also accepts the shared `S3` options — `prefix`, `maxSize`, `allowedContentTypes`, `expiresIn`, `publicUrl`, `sessionToken`.
 
+## `new CloudflareImages(options)`
+
+Cloudflare Images via Direct Creator Upload. Not S3-compatible, so it does not go through the signer. **Neither size nor content type is bound to the URL it issues** — see [providers.md](providers.md#non-s3-providers) before choosing it.
+
+### Options
+
+| Option                | Type       | Default    | Notes |
+| --------------------- | ---------- | ---------- | ----- |
+| `accountId`           | `string`   | —          | **Required.** 32-character hex account id. |
+| `apiToken`            | `string`   | —          | **Required.** Needs Cloudflare Images Write. A secret. |
+| `accountHash`         | `string`   | —          | Needed for `publicUrl`. Not the account id. |
+| `variant`             | `string`   | `'public'` | Variant used in delivery URLs. |
+| `expiresIn`           | `number`   | `1800`     | Seconds, 120–21600. Outside that range it throws. |
+| `maxSize`             | `number`   | `10485760` | Cloudflare's own ceiling. |
+| `allowedContentTypes` | `string[]` | —          | Checked at mint only. |
+| `requireSignedURLs`   | `boolean`  | —          | Require signed delivery URLs. |
+
+### `createUploadTicket(options) → Promise<UploadTicket>`
+
+Performs a network request. Returns a `singleUse` multipart POST ticket whose `key` is the Cloudflare image id.
+
+Takes `fileName`, `contentType`, `size`, and optionally `metadata` (JSON, 1024-byte cap), `expiresIn`, `id` (custom image id), `requireSignedURLs`.
+
+### `deleteObject(imageId) → Promise<void>`
+
+Deletes an image, drafts included. A 404 is treated as success.
+
+## `new SupabaseStorage(options)`
+
+Supabase Storage through its native REST API. Prefer the `Supabase` preset unless you need row-level security per request or image transformations. **The upload token binds neither size nor content type** — see [providers.md](providers.md#non-s3-providers).
+
+### Options
+
+| Option                | Type       | Default | Notes |
+| --------------------- | ---------- | ------- | ----- |
+| `projectRef`          | `string`   | —       | Subdomain of your Supabase URL. One of this or `url`. |
+| `url`                 | `string`   | —       | Full storage base URL, for self-hosted. |
+| `serviceRoleKey`      | `string`   | —       | **Required.** Bypasses RLS. Pass a user JWT instead to have RLS apply. |
+| `bucket`              | `string`   | —       | **Required.** |
+| `prefix`              | `string`   | `''`    | Enforced on explicit keys, as with `S3`. |
+| `publicUrl`           | `string`   | —       | CDN base for `publicUrl`. |
+| `maxSize`             | `number`   | —       | Checked at mint only. |
+| `allowedContentTypes` | `string[]` | —       | Checked at mint only. |
+| `upsert`              | `boolean`  | `false` | Allow overwriting. |
+
+### `createUploadTicket(options) → Promise<UploadTicket>`
+
+Performs a network request. Takes `fileName`, `contentType`, `size`, and optionally `key`, `prefix`, `upsert`. There is deliberately **no `expiresIn`**: the signing route ignores it and uses the storage server's own setting, so the real expiry is read back out of the issued token.
+
+### `createDownloadUrl(key, options?) → Promise<string>`
+
+`options` takes `expiresIn` (seconds, default 900 — honoured here, unlike uploads) and `transform`:
+
+```ts
+await storage.createDownloadUrl('uploads/photo.jpg', {
+	expiresIn: 300,
+	transform: { width: 400, height: 300, resize: 'cover', format: 'webp', quality: 80 },
+});
+```
+
+`resize` is `'cover' | 'contain' | 'fill'`, `format` is `'origin' | 'avif' | 'webp'`, `quality` is 20–100.
+
+### `deleteObject(key) → Promise<void>`
+
+A 404 is treated as success.
+
 ---
 
 # `uplifty/react`
@@ -205,12 +271,15 @@ Starting a new upload aborts any previous one. In-flight uploads are aborted on 
 
 ```ts
 interface UploadTicket {
-	method: 'PUT'; // a union, so adding multipart POST later is not breaking
+	method: 'PUT' | 'POST'; // POST sends multipart/form-data
 	url: string;
 	headers?: Record<string, string>;
+	fields?: Record<string, string>; // POST only, sent before the file
+	fileField?: string; // POST only, defaults to 'file'
 	key: string;
 	publicUrl?: string;
 	expiresAt: number; // epoch ms
+	singleUse?: boolean; // a failed attempt spends the URL; retry mints a new one
 }
 
 interface UploadResult {

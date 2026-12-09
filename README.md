@@ -190,7 +190,7 @@ That is the whole integration. [Connecting a real S3 bucket](docs/aws-s3-setup.m
 | **Progress and cancel**  | Byte-accurate progress via XHR, `AbortSignal` cancellation, per-file and aggregate.                          |
 | **Retries**              | Exponential backoff on transient failures, with automatic ticket refresh when one expires mid-retry.         |
 | **Concurrency**          | `uploadAll` runs a bounded worker pool and stops dispatching on the first failure.                           |
-| **Eight backends**       | One signer, [eight providers](docs/providers.md) — S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase. |
+| **Ten backends**         | One signer, [eight S3-compatible providers](docs/providers.md) — S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase — plus [Cloudflare Images and Supabase's native API](docs/providers.md#non-s3-providers), which trade signature-bound limits for transforms and row-level security. |
 | **Genuinely small**      | 3.9 kB gzipped in the browser, zero dependencies, tree-shakeable, ESM + CJS.                                  |
 | **Runs anywhere**        | WebCrypto only — Node, Bun, Deno, Workers, Edge. No `aws-sdk`, no Node built-ins.                             |
 
@@ -243,7 +243,7 @@ The server half needs only `crypto.subtle` and `fetch`, both of which are standa
 
 ## Roadmap
 
-Google Cloud Storage, Azure Blob, Cloudflare Images, native Supabase, multipart uploads for very large files, and framework adapters beyond React are tracked as [open issues](https://github.com/nitin-1926/UpLifty/issues) with the research already done. Contributions welcome — start with [CONTRIBUTING.md](.github/CONTRIBUTING.md).
+Google Cloud Storage, Azure Blob, multipart uploads for very large files, and framework adapters beyond React are tracked as [open issues](https://github.com/nitin-1926/UpLifty/issues) with the research already done. Contributions welcome — start with [CONTRIBUTING.md](.github/CONTRIBUTING.md).
 
 ## Contributing
 
