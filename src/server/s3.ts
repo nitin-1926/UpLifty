@@ -79,6 +79,22 @@ export interface CreateUploadTicketOptions {
  *
  * This class holds your secret key and must only ever be constructed on a
  * server, an edge function, or another trusted runtime - never in browser code.
+ *
+ * There is no `upload()` method, and that is not the same as being unable to
+ * upload from a server. A ticket is a presigned PUT URL plus the headers it was
+ * signed with; any HTTP client that sends those headers verbatim can redeem one,
+ * including `fetch` in this same process:
+ *
+ * ```ts
+ * const ticket = await storage.createUploadTicket({
+ *   fileName: 'creative.jpg',
+ *   contentType: 'image/jpeg',
+ *   size: bytes.byteLength, // must be exact - content-length is signed
+ * });
+ * await fetch(ticket.url, { method: 'PUT', headers: ticket.headers, body: bytes });
+ * ```
+ *
+ * See `docs/server-side-uploads.md` for the full recipe and the ways `size` bites.
  */
 export class S3 {
 	private readonly options: Required<Pick<S3Options, 'region' | 'bucket' | 'expiresIn' | 'prefix'>> & S3Options;
@@ -222,8 +238,12 @@ export class S3 {
 	}
 
 	/**
-	 * Mints a ticket the browser can redeem to upload one file directly to
-	 * storage. Your credentials never leave this process.
+	 * Mints a ticket for one file upload. Your credentials never leave this
+	 * process.
+	 *
+	 * Usually the browser redeems it, but nothing here is browser-specific - if
+	 * you already hold the bytes, redeem it with `fetch` on this server. See the
+	 * `S3` class docs for the four-line version.
 	 *
 	 * @throws {UpliftyError} with code `validation` if the file breaks a configured constraint.
 	 */
