@@ -227,6 +227,13 @@ export class Uplifty {
 				if (isUpliftyError(error) && (error.code === 'ticket' || error.code === 'expired' || error.status === 403)) {
 					ticket = undefined;
 				}
+				// A one-shot URL is spent whatever went wrong - even a network blip
+				// that never reached the provider, since we cannot tell the two
+				// apart from here. Replaying it would fail for a second, unrelated
+				// reason and bury the first one.
+				if (ticket?.singleUse) {
+					ticket = undefined;
+				}
 			}
 		}
 

@@ -18,6 +18,24 @@ const percentOf = (loaded: number, total: number): number =>
 	total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
 
 /**
+ * Builds the `multipart/form-data` body a POST ticket describes.
+ *
+ * Field order is load-bearing: an S3 POST policy requires the file last, and
+ * providers that stream the parse stop reading fields once they reach it.
+ */
+const buildFormData = (ticket: UploadTicket, file: Blob): FormData => {
+	const form = new FormData();
+	for (const [name, value] of Object.entries(ticket.fields ?? {})) {
+		form.append(name, value);
+	}
+	// Providers sniff the format from the part's filename, so send a real one.
+	// A Blob has no `name`; fall back to the last segment of the key.
+	const fileName = (file as File).name || ticket.key.split('/').pop() || 'upload';
+	form.append(ticket.fileField ?? 'file', file, fileName);
+	return form;
+};
+
+/**
  * Sends one file to the destination described by a ticket.
  *
  * @returns The ETag the provider assigned, when CORS exposes it.
@@ -28,6 +46,7 @@ export const redeemTicket = (
 	options: RedeemOptions = {},
 ): Promise<{ etag?: string }> => {
 	const { onProgress, signal, timeout = 0 } = options;
+	const isMultipart = ticket.method === 'POST';
 
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
@@ -52,6 +71,11 @@ export const redeemTicket = (
 			xhr.timeout = timeout;
 
 			for (const [name, value] of Object.entries(ticket.headers ?? {})) {
+				// Setting content-type on a multipart POST replaces what the browser
+				// would have written, losing the boundary parameter with it. The
+				// provider then cannot split the body and rejects it as malformed,
+				// so dropping the header is the only correct handling.
+				if (isMultipart && name.toLowerCase() === 'content-type') continue;
 				xhr.setRequestHeader(name, value);
 			}
 		} catch (error) {
@@ -112,6 +136,6 @@ export const redeemTicket = (
 			reject(new UpliftyError('aborted', 'Upload aborted'));
 		};
 
-		xhr.send(file);
+		xhr.send(isMultipart ? buildFormData(ticket, file) : file);
 	});
 };
