@@ -8,6 +8,66 @@ Newest entry first.
 
 ## Log
 
+### 2026-12-09 — Standing up a real Supabase found three bugs my 20 tests could not
+
+**Context.** The Supabase adapter had 20 passing tests, all stubbing `fetch`. The advisor's challenge was blunt and correct: those tests prove my *reading* of the source, nothing more. So I ran `supabase/storage-api` 1.106.1 against `postgres:17` locally and pointed the adapter at it.
+
+**Bug 1, which would have broken every single upload.** The signing route reads `content-type` to pre-check the bucket's MIME allowlist, so I sent it. But the signing POST has no body, and Fastify rejects a content-type it has no parser registered for with `415 FST_ERR_CTP_INVALID_MEDIA_TYPE` *before the handler runs*. Confirmed on a minimal Fastify route shaped like Supabase's. Not a subtle degradation — a 100% failure rate, and every stubbed test was green.
+
+**Bugs 2 and 3, one root cause.** Supabase answers `400` on the wire for failures that are nothing of the kind and puts the real status in the body as a string:
+
+```
+400 {"statusCode":"403","error":"Unauthorized","message":"Invalid Compact JWS","code":"AccessDenied"}
+400 {"statusCode":"404","error":"not_found","message":"Object not found","code":"NoSuchKey"}
+```
+
+So branching on `response.status` reported a bad service-role key as `code: 'upload'` — a server fault — and made `deleteObject()` throw for an object that was already gone, breaking the idempotency its own docstring promised. Both now route through one `parseError` helper, and `err.status` is the status Supabase *meant*.
+
+**The lesson is about the shape of the test, not the count.** Twenty tests at the wrong boundary found nothing; one live round trip found three. A stub encodes my belief about the protocol, so it can only ever confirm it. Where the risk is "did I read the other system right", the test has to talk to the other system. The live run also turned a documented caveat into a measured one: a ticket minted for a 10-byte `image/png` accepted 9000 bytes of `text/html` with a `200`.
+
+**Reproduction, since it is not yet automated.** `postgres:17` with roles `anon`/`authenticated`/`service_role` (the last two needing `BYPASSRLS`) and `supabase_storage_admin` owning the database; `supabase/storage-api` with `DB_INSTALL_ROLES=true`, `STORAGE_BACKEND=file`, and HS256 JWTs whose `role` claim matches. Putting that in CI is follow-up work; Cloudflare Images stays unverified until someone supplies an account, and the docs say so rather than implying parity with the S3 path.
+
+### 2026-12-09 — The fix for the documentation defect was itself stripped by the build
+
+**Context.** The 30 July entry below ends by congratulating itself for putting the server-side-upload explanation in the `@packageDocumentation` comment of `src/server/index.ts`, "because both reviewers reached their conclusion by reading the source". It shipped in 2.0.1.
+
+**It never reached a single consumer.** `grep -rn "upload()" dist/server/` returns nothing. The published `dist/server/index.d.ts` starts straight at `import`. `src/server/index.ts` is pure re-exports, so a leading comment attaches to no declaration and tsup drops it. `src/react/index.ts` keeps its identical block only because an `interface` happens to follow it in the same file.
+
+**Lesson, and it generalises past this bug.** I verified the comment was *written*, not that it was *delivered*. For anything whose whole purpose is to be seen by someone else, the check has to run at the delivery point: `dist/`, the tarball, the installed `node_modules` — not the source file I just edited. The same class of mistake produced the previous entry's sibling: `MIGRATION.md` was referenced from the README for months while `files` excluded it from the tarball.
+
+Moved onto the `S3` class and `createUploadTicket()` JSDoc, and confirmed in `dist/server/index.d.ts` and `.d.cts` before committing. Released as 2.0.2.
+
+### 2026-12-09 — Two non-S3 providers, and refusing to claim parity for them
+
+**Context.** Added `CloudflareImages` and `SupabaseStorage` (native API). Both were requested as "add Supabase and Cloudflare storage", which the `R2` and `Supabase` presets already covered — the real gap was the non-S3 surface of each.
+
+**The decision that shaped both adapters.** Neither provider's API can bind `content-type` or `content-length` to the URL it hands out. Supabase's upload token is a JWT whose payload is `{ owner, url, upsert, scope }` — the type and size are simply not in it. Cloudflare's `uploadURL` carries no constraints either. So the library's headline security property, the one the README leads with, does not hold for these two.
+
+I could have let the uniform `createUploadTicket()` signature imply otherwise. Instead both module docs, `providers.md`, `api.md` and the changelog state the gap plainly and name the provider's own bucket limits as the real enforcement. An adapter that silently weakens a security guarantee while presenting the same API is worse than no adapter: it converts an informed choice into an invisible regression.
+
+**Rejected:** a per-ticket `expiresIn` on `SupabaseStorage`. The signing route ignores a requested duration and uses the server's `UPLOAD_SIGNED_URL_EXPIRATION_TIME`. An option that silently does nothing is worse than an absent one, so the parameter is absent and the real expiry is read out of the issued token's `exp` instead of assuming the documented 60-second default.
+
+**Read the implementation, not the schema.** Supabase's published response schema for the signing route still advertises `/object/sign/upload/...`; the server returns `/object/upload/sign/...`. Building from the documented example would have shipped a URL that 404s on every upload. Verified every route against `supabase/storage` source. Dropped `x-metadata` support entirely rather than guess at `parseUserMetadata`'s encoding after two attempts failed to locate it — a silently corrupted metadata field is worse than an absent feature.
+
+### 2026-12-09 — A retry that replayed a spent URL, found by reading the retry loop
+
+**Context.** Cloudflare's `uploadURL` is one-shot. While wiring it up I read `src/client/index.ts` rather than assuming the retry path was provider-agnostic.
+
+**The bug.** The loop reuses a ticket across attempts unless it is near expiry or the error explicitly indicts it (`ticket`, `expired`, or a 403). A plain network blip — `code: 'upload'`, no status — keeps the ticket. For a one-shot URL that means attempt two replays a consumed URL and fails for a reason unrelated to the first failure, burying the original error.
+
+Added `UploadTicket.singleUse`; the client now discards such a ticket after *any* failed attempt, since from the client there is no way to tell a blip that never reached the provider from one that did. Consequence worth knowing: a retry lands under a different image id and leaves a draft record behind. That is inherent to one-shot URLs, so it is documented rather than hidden.
+
+### 2026-12-09 — Verifying the security claim instead of asserting it
+
+**Context.** Two reviewers had already called the package thin; #5 (live integration tests) had been open since the start. The unit suite had 121 tests and could not have caught a signer that was self-consistently wrong.
+
+**What the new suite proves that the old one could not.** A ticket signed for 100 bytes, redeemed with 5000, is refused by a real server. A ticket signed for `image/png`, redeemed as `text/html`, is refused. Those are assertions about a remote server's behaviour; no amount of local testing substitutes.
+
+**Finding along the way.** MinIO's images are unreachable from this machine (Docker Hub denies `minio/minio`, quay.io 401s). `adobe/s3mock` pulls but accepts any signature, so the negative tests would *fail* against it while the library behaved correctly — a mock is useless as an oracle for exactly the property under test. Settled on SeaweedFS, which enforces real SigV4, and defaulted the harness to it because it is what I actually verified rather than what would read better in a config file. `UPLIFTY_IT_IMAGE` swaps in MinIO.
+
+**Two guards worth keeping.** The suite throws rather than skips when `CI` is set without a server configured, because a skipped integration job reports green while proving nothing. And the smoke test now bundles an S3-only consumer with esbuild and asserts the other providers vanish: the server entry grew 5575 → 8580 B gzipped, which looks alarming until you measure that a consumer importing only `S3` ships 3727 B. That makes the entry-file budget a weak proxy, so the thing that matters got its own budget — mutation-tested by pinning an adapter with a top-level side effect, which fails it.
+
+
 ### 2026-07-30 — Two reviewers read the source and reached the same wrong conclusion
 
 **Context.** Two independent server-side integrators evaluated v2 within three days. Both concluded it could not upload bytes held on a server — that v2 had dropped v1's `.upload()`. One committed that conclusion to their repo history.
