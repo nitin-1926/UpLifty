@@ -88,6 +88,6 @@ body:
           label: Before you file
           description: A network error with no HTTP status is almost always CORS.
           options:
-              - label: I have checked the [CORS setup](https://github.com/nitin-1926/UpLifty#configure-your-bucket-for-direct-uploads) if this is an upload failure
+              - label: I have checked the [CORS setup](https://github.com/nitin-1926/UpLifty/blob/main/docs/aws-s3-setup.md#step-2--apply-a-cors-rule) if this is an upload failure
               - label: I have confirmed no credentials appear anywhere in this report
                 required: true
