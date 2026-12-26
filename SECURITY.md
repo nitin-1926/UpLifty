@@ -10,7 +10,7 @@
 
 ## 1.x is unsafe by design
 
-Uplifty 1.x required AWS credentials to be passed to a class constructed in browser code, which placed them in the public JavaScript bundle. There is no patch for this; the design was wrong. 1.x will be deprecated on npm when 2.0.0 publishes.
+Uplifty 1.x required AWS credentials to be passed to a class constructed in browser code, which placed them in the public JavaScript bundle. There is no patch for this; the design was wrong. Every 0.x and 1.x version is deprecated on npm.
 
 **If you shipped a 1.x integration:**
 
@@ -36,14 +36,16 @@ Understanding what Uplifty does and does not protect makes reports more useful.
 ### What the library guarantees
 
 - **Credentials stay server-side.** `uplifty/server` is a separate entry point with no path from the browser bundle. The browser client has no credential handling at all.
-- **Tickets are narrowly scoped.** A presigned ticket is bound to one object key, one content type, one exact byte length, and a short expiry. `content-type` and `content-length` are part of the signature, so a ticket for a 2 MB PNG cannot be redeemed for anything else. Enforcement happens at the storage provider.
+- **Tickets are narrowly scoped.** A ticket from `S3` or any of its presets is bound to one object key, one content type, one exact byte length, and a short expiry. `content-type` and `content-length` are part of the signature, so a ticket for a 2 MB PNG cannot be redeemed for anything else. Enforcement happens at the storage provider. **This does not hold for `CloudflareImages` and `SupabaseStorage`**, whose APIs cannot bind either value: there the limits are checked when the ticket is minted, and the provider's own bucket limits are the real ceiling.
+- **A ticket is not single-use.** Until it expires, whoever holds it can write that one key again, with different bytes of the same type and length. If you validate an object and then rely on it, pin the version you validated (its ETag) when you copy or serve it. Cloudflare Images tickets are the exception: any attempt spends them.
 - **Generated keys cannot escape their prefix.** Path traversal, empty segments, control characters and oversized keys are rejected before signing, and an explicit `key` must start with the configured prefix. Never build a key, prefix or `expiresIn` out of unvalidated client input — pass the fields through explicitly rather than spreading a request body.
 - **Generated keys do not collide.** Every generated key carries a UUID, so one user cannot overwrite another's object by uploading the same filename.
 
 ### Two sharp edges worth knowing
 
-- **`image/*` includes `image/svg+xml`.** SVG is a script-bearing format. If the bucket is publicly readable and served from an origin that shares cookies or CORS trust with your app, an uploaded SVG is stored XSS. Enumerate raster types (`image/png`, `image/jpeg`, `image/webp`) instead of the wildcard, serve user content from a separate origin, or force `response-content-disposition: attachment`.
-- **Never spread a request body into `createUploadTicket`.** `key`, `prefix`, `expiresIn` and `metadata` are all trusted inputs. TypeScript annotations are erased at runtime, so `createUploadTicket({ ...body, prefix })` lets a client name any key it likes. List the three fields you actually want explicitly. An explicit `key` is additionally required to start with the configured prefix, but that guard only helps when a prefix is set.
+- **`image/*` includes `image/svg+xml`.** SVG is a script-bearing format. If the bucket is publicly readable and served from an origin that shares cookies or CORS trust with your app, an uploaded SVG is stored XSS. Enumerate raster types (`image/png`, `image/jpeg`, `image/webp`) instead of the wildcard, serve user content from a separate origin, or have your CDN add `Content-Disposition: attachment`.
+- **Never spread a request body into `createUploadTicket`.** `key`, `prefix`, `expiresIn` and `metadata` are all trusted inputs. TypeScript annotations are erased at runtime, so `createUploadTicket({ ...body, prefix })` lets a client name any key inside that prefix, extend the ticket to seven days, and write metadata you never approved. List the three fields you actually want explicitly. An explicit `key` must start with the prefix, but that guard only helps when *you* set the prefix.
+- **Do not trust a key the browser reports back.** After an upload your client tells you which key it used. Check that it starts with that user's prefix before saving it, or one user can attach another's object to their own account and read it through your download route.
 
 ### What is your responsibility
 
