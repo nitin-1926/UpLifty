@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { deriveSigningKey, formatDates, presign, uriEncode } from '../server/sigv4';
 
@@ -139,5 +139,62 @@ describe('presign guardrails', () => {
 	it('encodes key paths without encoding the separators', async () => {
 		const url = await presign({ ...base, path: '/folder/my file.png', expiresIn: 900 });
 		expect(url).toContain('/folder/my%20file.png');
+	});
+});
+
+/**
+ * AWS publishes no vector for the request this library actually makes: a PUT
+ * with signed content headers, an awkward key and temporary credentials. So the
+ * canonical request is written out here by hand, from the spec, and hashed with
+ * node:crypto. Corrupting header joining, query sorting or path encoding in the
+ * signer passed every other test in this file.
+ */
+describe('full PUT signature, cross-checked against node:crypto', () => {
+	it('matches a hand-written canonical request', async () => {
+		const url = await presign({
+			method: 'PUT',
+			host: 'b.s3.us-east-1.amazonaws.com',
+			path: '/dir/a b(1)+&é.png',
+			region: 'us-east-1',
+			accessKeyId: 'AKIA',
+			secretAccessKey: AWS_EXAMPLE_SECRET,
+			sessionToken: 'tok/en+value=',
+			expiresIn: 900,
+			headers: { 'content-type': 'image/png', 'content-length': '42' },
+			date: new Date('2024-01-02T03:04:05Z'),
+		});
+
+		const canonicalRequest = [
+			'PUT',
+			'/dir/a%20b%281%29%2B%26%C3%A9.png',
+			[
+				'X-Amz-Algorithm=AWS4-HMAC-SHA256',
+				'X-Amz-Credential=AKIA%2F20240102%2Fus-east-1%2Fs3%2Faws4_request',
+				'X-Amz-Date=20240102T030405Z',
+				'X-Amz-Expires=900',
+				'X-Amz-Security-Token=tok%2Fen%2Bvalue%3D',
+				'X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost',
+			].join('&'),
+			'content-length:42',
+			'content-type:image/png',
+			'host:b.s3.us-east-1.amazonaws.com',
+			'',
+			'content-length;content-type;host',
+			'UNSIGNED-PAYLOAD',
+		].join('\n');
+		const stringToSign = [
+			'AWS4-HMAC-SHA256',
+			'20240102T030405Z',
+			'20240102/us-east-1/s3/aws4_request',
+			createHash('sha256').update(canonicalRequest).digest('hex'),
+		].join('\n');
+		const key = ['20240102', 'us-east-1', 's3', 'aws4_request'].reduce<Buffer | string>(
+			(k, part) => createHmac('sha256', k).update(part).digest(),
+			`AWS4${AWS_EXAMPLE_SECRET}`,
+		);
+
+		expect(new URL(url).searchParams.get('X-Amz-Signature')).toBe(
+			createHmac('sha256', key).update(stringToSign).digest('hex'),
+		);
 	});
 });
