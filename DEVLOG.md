@@ -35,7 +35,7 @@ So branching on `response.status` reported a bad service-role key as `code: 'upl
 
 **Lesson, and it generalises past this bug.** I verified the comment was *written*, not that it was *delivered*. For anything whose whole purpose is to be seen by someone else, the check has to run at the delivery point: `dist/`, the tarball, the installed `node_modules` — not the source file I just edited. The same class of mistake produced the previous entry's sibling: `MIGRATION.md` was referenced from the README for months while `files` excluded it from the tarball.
 
-Moved onto the `S3` class and `createUploadTicket()` JSDoc, and confirmed in `dist/server/index.d.ts` and `.d.cts` before committing. Released as 2.0.2.
+Moved onto the `S3` class and `createUploadTicket()` JSDoc, and confirmed in `dist/server/index.d.ts` and `.d.cts` before committing. Prepared as 2.0.2, shipped in 2.1.0.
 
 ### 2026-12-09 — Two non-S3 providers, and refusing to claim parity for them
 

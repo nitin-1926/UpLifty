@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.1.0] - 2026-12-09
+## [2.1.0] - 2026-12-26
 
 ### Added
 
@@ -14,6 +14,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`UploadTicket.singleUse`.** Marks a URL that any attempt spends. The client previously reused a ticket across retries unless the error indicted it, which for a one-shot URL meant replaying a consumed URL after a network blip and failing for a second, unrelated reason. A `singleUse` ticket is now discarded after any failed attempt and the retry mints a fresh one.
 - **Live integration suite.** `npm run s3:up && npm run test:integration` runs a round trip against a real S3-compatible server in Docker: bytes are read back and compared, and a body that disagrees with the signed `content-length` or `content-type` is confirmed to be refused. That last part is the library's central security claim, and until now nothing verified it against a real server — the unit tests can only check that the signer agrees with itself. Runs in CI on every push.
 - `smoke` now asserts that a consumer importing only `S3` tree-shakes every other provider away, and budgets that bundle separately. The server entry file necessarily grows with each provider; what a consumer ships does not, and that is the number worth guarding.
+
+- `docs/server-side-uploads.md` — uploading bytes you already hold, with the `size` footgun spelled out: `content-length` is bound into the signature, so a wrong `size` fails as `SignatureDoesNotMatch` and reads like a credentials problem.
+- A migration row mapping v1's server-side `.upload(file)` onto mint-and-redeem.
+
+### Fixed
+
+- **`uplifty/server` now explains, in the types you actually get, that a ticket is not browser-only.** Two independent reviewers read the 2.0.x source, saw `createUploadTicket()` with no `upload()` beside it, and concluded v2 had dropped v1's server-side upload. It had not: a ticket is a presigned PUT URL plus the headers it was signed with, and `fetch` on your own server can redeem one. The explanation was added to `src/server/index.ts` in 2.0.1 as an `@packageDocumentation` block — which the bundler strips, because that module is pure re-exports and the comment attaches to no declaration. It never reached `node_modules`. It now lives on the `S3` class and `createUploadTicket()`, which do survive into `dist/server/index.d.ts`, so it shows up on hover.
+- **`MIGRATION.md` is now in the published tarball.** It was referenced from the README and the 2.0.0 changelog but excluded by `files`, so every link to it from inside an installed copy was dead.
+- **The migration guide no longer lists symbols that never existed.** It claimed `sanitizeFileName` and `generateKey` were exported from `uplifty/server`; neither is. A migration guide that misdirects is worse than one that omits, because it turns a lookup into a search.
 
 ### Changed
 
@@ -27,22 +36,9 @@ Both new adapters are weaker than the S3 path in one specific way, and the docs 
 
 **`CloudflareImages` has not been run against a live Cloudflare account.** It was built from Cloudflare's documented contract, and its `multipart/form-data` encoding of the mint request is the specific thing their docs are self-contradictory about. Treat the first integration as a test.
 
+There is no 2.0.2 release. Its fixes were prepared as one and are published here instead; the three `Fixed` entries above are that work.
+
 **A 2.0.x browser client cannot redeem a `POST` ticket.** `fields`, `fileField` and the `FormData` body arrived in 2.1.0, and an older client would send the raw bytes with a `POST` and no boundary. If your server mints Cloudflare Images tickets, the browser half must be 2.1.0 or newer. Mixing an older client with a newer server is safe for every other provider, since their tickets are unchanged `PUT`s.
-
-## [2.0.2] - 2026-12-09
-
-Documentation only. No runtime code changed.
-
-### Fixed
-
-- **`uplifty/server` now explains, in the types you actually get, that a ticket is not browser-only.** Two independent reviewers read the 2.0.x source, saw `createUploadTicket()` with no `upload()` beside it, and concluded v2 had dropped v1's server-side upload. It had not: a ticket is a presigned PUT URL plus the headers it was signed with, and `fetch` on your own server can redeem one. The explanation was added to `src/server/index.ts` in 2.0.1 as an `@packageDocumentation` block — which the bundler strips, because that module is pure re-exports and the comment attaches to no declaration. It never reached `node_modules`. It now lives on the `S3` class and `createUploadTicket()`, which do survive into `dist/server/index.d.ts`, so it shows up on hover.
-- **`MIGRATION.md` is now in the published tarball.** It was referenced from the README and the 2.0.0 changelog but excluded by `files`, so every link to it from inside an installed copy was dead.
-- **The migration guide no longer lists symbols that never existed.** It claimed `sanitizeFileName` and `generateKey` were exported from `uplifty/server`; neither is. A migration guide that misdirects is worse than one that omits, because it turns a lookup into a search.
-
-### Added
-
-- `docs/server-side-uploads.md` — uploading bytes you already hold, with the `size` footgun spelled out: `content-length` is bound into the signature, so a wrong `size` fails as `SignatureDoesNotMatch` and reads like a credentials problem.
-- A migration row mapping v1's server-side `.upload(file)` onto mint-and-redeem.
 
 ## [2.0.1] - 2026-07-27
 
