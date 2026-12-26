@@ -34,7 +34,7 @@ const s3 = new S3({
 });
 
 /** Uploads bytes you already have. Returns the key they landed at. */
-async function putBytes(bytes: Uint8Array, fileName: string, contentType: string) {
+async function putBytes(bytes: Uint8Array<ArrayBuffer>, fileName: string, contentType: string) {
 	const ticket = await s3.createUploadTicket({
 		fileName,
 		contentType,

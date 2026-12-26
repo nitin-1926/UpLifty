@@ -190,7 +190,7 @@ Store `result.key` in your database. It is the durable handle; URLs are derived 
 Before wiring up UI, confirm the credentials and CORS are right with a five-line script:
 
 ```ts
-// scripts/verify-s3.ts  —  run with: npx tsx scripts/verify-s3.ts
+// scripts/verify-s3.mts  —  run with: npx tsx scripts/verify-s3.mts
 import { S3 } from 'uplifty/server';
 
 const storage = new S3({
@@ -215,8 +215,7 @@ const response = await fetch(ticket.url, {
 
 console.log(response.ok ? `✅ uploaded ${ticket.key}` : `❌ ${response.status}`);
 if (!response.ok) console.log(await response.text());
-
-await storage.deleteObject(ticket.key);
+else await storage.deleteObject(ticket.key); // needs s3:DeleteObject
 ```
 
 A `403` here means the IAM policy is wrong (the request reached S3 and was refused). A network error from the *browser* but success from this script means CORS is wrong — this script is not subject to CORS, which is exactly what makes it a useful bisection.
@@ -301,7 +300,7 @@ Direct upload means you pay S3 for storage and requests, and nothing for bandwid
 }
 ```
 
-Uploading to `tmp/` first and copying to a permanent prefix once your server has validated the file means abandoned uploads clean themselves up.
+Uploading to `tmp/` first and copying to a permanent prefix once your server has validated the file means abandoned uploads clean themselves up. Copy with `CopySourceIfMatch` set to the ETag you validated: the ticket works until it expires, so the staged object can change after your check.
 
 **Enable versioning** if overwrites would be destructive. Uplifty generates collision-free keys by default, so accidental overwrites are unlikely — but explicit `key` values are your responsibility.
 
@@ -314,7 +313,7 @@ Uploading to `tmp/` first and copying to a permanent prefix once your server has
 | Network error in the browser, works from a script               | CORS rule missing, or your origin is not in `AllowedOrigins`                                             |
 | `403 SignatureDoesNotMatch`                                     | The client changed something after signing — usually a `content-type` differing from the declared one    |
 | `403 AccessDenied`                                              | IAM policy lacks `s3:PutObject`, or the resource ARN is missing its `/*`                                 |
-| `400` mentioning a header                                       | `metadata` keys are not in the CORS `AllowedHeaders` as `x-amz-meta-<key>`                               |
+| Network error only when `metadata` is set                       | `metadata` keys are not in the CORS `AllowedHeaders` as `x-amz-meta-<key>`                               |
 | Upload succeeds, `result.etag` is `undefined`                   | `ExposeHeaders: ["ETag"]` missing from the CORS rule                                                     |
 | `403` only for uploads that took a while                        | Ticket expired mid-upload — raise `expiresIn` for large files                                            |
 | Everything 403s after roughly an hour                           | Temporary role credentials expired; construct `S3` per request                                           |

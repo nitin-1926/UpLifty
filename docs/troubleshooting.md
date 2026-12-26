@@ -105,9 +105,9 @@ const getStorage = async () => {
 
 ---
 
-## `400 Bad Request` mentioning a header
+## Network error only when `metadata` is set
 
-Usually `metadata`. Every key you pass becomes an `x-amz-meta-<key>` header that the browser must send, so each one needs a matching entry in the bucket's CORS `AllowedHeaders`.
+Every key you pass becomes an `x-amz-meta-<key>` header that the browser must send, so each one needs a matching entry in the bucket's CORS `AllowedHeaders`. Without it the preflight fails, and a failed preflight reaches JavaScript as a network error with no status.
 
 ```ts
 await storage.createUploadTicket({ /* … */, metadata: { albumId: '42' } });
@@ -170,7 +170,7 @@ Your endpoint, not the storage provider. Check `error.status` and `error.respons
 
 ## `UpliftyError: code 'config'`
 
-A setup bug. Thrown at construction when `getTicket` is missing on the client, or when `accessKeyId`/`secretAccessKey`/`region`/`bucket` is missing or malformed on the server (an invalid bucket name or endpoint URL) — usually an environment variable that is undefined here. Also thrown at signing time for an `expiresIn` outside 1–604800 seconds, or a runtime without WebCrypto. Never swallow this one.
+A setup bug. Thrown at construction when `getTicket` is missing on the client, or when `accessKeyId`/`secretAccessKey`/`region`/`bucket` is missing or malformed on the server (an invalid bucket name or endpoint URL) — usually an environment variable that is undefined here. `maxSize is NaN` is the same thing: `Number(process.env.MAX_SIZE)` with the variable unset. Also thrown at signing time for an `expiresIn` outside 1–604800 seconds, a runtime without WebCrypto, or credentials that Cloudflare Images or Supabase's native API refused. Never swallow this one.
 
 ## `crypto.randomUUID is not a function` / `crypto.subtle is undefined`
 
