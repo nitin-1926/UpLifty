@@ -10,10 +10,10 @@
 #
 # The default image is SeaweedFS because it is what the round trip was actually
 # verified against - it enforces SigV4 presigned signatures, including the
-# content-length and content-type bindings the negative tests rely on. MinIO
-# works identically; set UPLIFTY_IT_IMAGE to swap it in. An S3 *mock* will not
-# do: mocks accept any signature, so the negative tests would fail against one
-# while the library was behaving correctly.
+# content-length and content-type bindings the negative tests rely on. An S3
+# *mock* will not do: mocks accept any signature, so the negative tests would
+# fail against one while the library was behaving correctly. To run against
+# anything else, start it yourself and set the UPLIFTY_IT_* variables.
 set -euo pipefail
 
 readonly NAME=uplifty-it-s3
@@ -27,7 +27,7 @@ readonly BUCKET=uplifty-test
 readonly IMAGE="${UPLIFTY_IT_IMAGE:-chrislusf/seaweedfs:4.50}"
 
 case "${1:-up}" in
-  down) docker rm -f "$NAME" >/dev/null 2>&1 || true; echo "removed $NAME"; exit 0 ;;
+  down) docker rm -fv "$NAME" >/dev/null 2>&1 || true; echo "removed $NAME"; exit 0 ;;
   up) ;;
   *) echo "usage: $0 [up|down]" >&2; exit 2 ;;
 esac
@@ -45,7 +45,8 @@ cat > "$CONFIG" <<JSON
 }
 JSON
 
-docker rm -f "$NAME" >/dev/null 2>&1 || true
+# -v: the image declares an anonymous volume, which otherwise outlives every run.
+docker rm -fv "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" -p "$PORT:8333" -v "$CONFIG:/etc/s3.json:ro" \
   "$IMAGE" server -s3 -s3.port=8333 -s3.config=/etc/s3.json -dir=/data >/dev/null
 
