@@ -32,8 +32,9 @@
 
 import { UpliftyError } from '../errors';
 import type { UploadTicket } from '../types';
-import { assertSafeKey, generateKey } from './keys';
-import { validateUpload } from './validate';
+import { providerFetch } from './http';
+import { assertSafeKey, resolveKey } from './keys';
+import { assertHostPart, assertHttpUrl, assertPathBucket, validateUpload } from './validate';
 
 /** Documented default when the storage server sets no override. */
 const FALLBACK_TOKEN_TTL_SECONDS = 60;
@@ -50,7 +51,8 @@ export interface SupabaseStorageOptions {
 	 */
 	url?: string;
 	/**
-	 * Service-role key. Bypasses row-level security entirely, so this must never
+	 * Service-role key: either a new `sb_secret_...` key or the legacy
+	 * `service_role` JWT, which Supabase is retiring in early 2027. Bypasses row-level security entirely, so this must never
 	 * reach a browser. To have RLS apply instead, pass a user's JWT here in a
 	 * per-request instance.
 	 */
@@ -171,50 +173,45 @@ export class SupabaseStorage {
 		}
 		// The bucket goes into a request path; a tenant-supplied one must not be
 		// able to escape its segment and address a different route.
-		if (bucket.includes('/') || bucket.includes('..')) {
-			throw new UpliftyError('config', `bucket "${bucket}" must not contain "/" or ".."`);
-		}
+		assertPathBucket(bucket);
 
 		if (url) {
-			let parsed: URL;
-			try {
-				parsed = new URL(url);
-			} catch {
-				throw new UpliftyError('config', `url is not a valid URL: "${url}"`);
-			}
-			if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-				throw new UpliftyError('config', `url must be http or https, got "${parsed.protocol}"`);
-			}
+			assertHttpUrl('url', url);
 			this.base = url.replace(/\/+$/, '');
 		} else {
-			if (!/^[a-z0-9-]+$/i.test(projectRef as string)) {
-				throw new UpliftyError('config', `projectRef "${projectRef}" is not a valid project reference`);
-			}
+			assertHostPart('projectRef', projectRef as string);
 			this.base = `https://${projectRef}.supabase.co/storage/v1`;
 		}
 	}
 
 	private get authHeader(): Record<string, string> {
-		return { authorization: `Bearer ${this.options.serviceRoleKey}` };
+		const { serviceRoleKey } = this.options;
+		// The `sb_` keys are not JWTs. Supabase takes them on `apikey` only, and
+		// anything that tries to verify one as a bearer token refuses it.
+		return serviceRoleKey.startsWith('sb_')
+			? { apikey: serviceRoleKey }
+			: { authorization: `Bearer ${serviceRoleKey}` };
 	}
 
-	private resolveKey(options: CreateSupabaseTicketOptions): string {
-		const prefix = options.prefix ?? this.options.prefix ?? '';
-		const key = options.key ?? generateKey(options.fileName, prefix);
-		assertSafeKey(key);
-		// Same guard as the S3 adapter: a generated key is inside the prefix by
-		// construction, an explicit one has to prove it, so spreading a request
-		// body into these options cannot overwrite another tenant's object.
-		if (options.key !== undefined && prefix) {
-			const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
-			if (!key.startsWith(normalized)) {
-				throw new UpliftyError(
-					'validation',
-					`Explicit key "${key}" must start with the configured prefix "${normalized}". Never build a key from unvalidated client input.`,
-				);
-			}
+	/** A refused request as an UpliftyError, blaming the key when it is the key. */
+	private refusal(action: string, response: Response, raw: string): UpliftyError {
+		const { code, message } = parseError(raw);
+		const status = effectiveStatus(response, raw);
+		const details = { status, response: raw.slice(0, 500) };
+		if (status === 401 || status === 403) {
+			return new UpliftyError(
+				'config',
+				`Supabase rejected the credentials for bucket "${this.options.bucket}" and would not ${action}: ${message ?? 'no detail'}${
+					code ? ` (${code})` : ''
+				}. This needs the service-role key - an anon key cannot do it. "new row violates row-level security policy" means the key is valid but not service-role; if you passed a user's JWT on purpose, it means that user is not allowed.`,
+				details,
+			);
 		}
-		return key;
+		return new UpliftyError(
+			'upload',
+			`Supabase refused to ${action}: ${status} ${message ?? raw.slice(0, 200)}`,
+			details,
+		);
 	}
 
 	/**
@@ -229,13 +226,17 @@ export class SupabaseStorage {
 		const { bucket, maxSize, allowedContentTypes } = this.options;
 		validateUpload(options, { maxSize, allowedContentTypes });
 
-		const key = this.resolveKey(options);
+		const key = resolveKey({
+			key: options.key,
+			fileName: options.fileName,
+			prefix: options.prefix ?? this.options.prefix ?? '',
+		});
 		const upsert = options.upsert ?? this.options.upsert ?? false;
 		const signUrl = `${this.base}/object/upload/sign/${encodeURIComponent(bucket)}/${encodeKeyPath(key)}`;
 
 		let response: Response;
 		try {
-			response = await fetch(signUrl, {
+			response = await providerFetch(signUrl, {
 				method: 'POST',
 				headers: {
 					...this.authHeader,
@@ -262,30 +263,15 @@ export class SupabaseStorage {
 		}
 
 		const raw = await response.text().catch(() => '');
-		const { code, message } = parseError(raw);
-		const status = effectiveStatus(response, raw);
-
-		if (status === 401 || status === 403) {
-			throw new UpliftyError(
-				'config',
-				`Supabase rejected the credentials for bucket "${bucket}": ${message ?? 'no detail'}${
-					code ? ` (${code})` : ''
-				}. Signing an upload needs the service-role key - an anon key cannot do it. "new row violates row-level security policy" here means the key is valid but not service-role.`,
-				{ status, response: raw.slice(0, 500) },
-			);
-		}
-		if (status === 404) {
-			throw new UpliftyError('config', `Supabase has no bucket "${bucket}": ${message ?? 'not found'}`, {
-				status,
-				response: raw.slice(0, 500),
-			});
-		}
 		if (!response.ok) {
-			throw new UpliftyError(
-				'upload',
-				`Supabase refused to sign the upload: ${status} ${message ?? raw.slice(0, 200)}`,
-				{ status, response: raw.slice(0, 500) },
-			);
+			if (effectiveStatus(response, raw) === 404) {
+				throw new UpliftyError(
+					'config',
+					`Supabase has no bucket "${bucket}": ${parseError(raw).message ?? 'not found'}`,
+					{ status: 404, response: raw.slice(0, 500) },
+				);
+			}
+			throw this.refusal('sign the upload', response, raw);
 		}
 
 		let token: string | undefined;
@@ -347,7 +333,7 @@ export class SupabaseStorage {
 		const url = `${this.base}/object/sign/${encodeURIComponent(bucket)}/${encodeKeyPath(key)}`;
 		let response: Response;
 		try {
-			response = await fetch(url, {
+			response = await providerFetch(url, {
 				method: 'POST',
 				headers: { ...this.authHeader, 'content-type': 'application/json' },
 				body: JSON.stringify({ expiresIn, ...(options.transform ? { transform: options.transform } : {}) }),
@@ -359,15 +345,7 @@ export class SupabaseStorage {
 		}
 
 		const raw = await response.text().catch(() => '');
-		if (!response.ok) {
-			const { message } = parseError(raw);
-			const status = effectiveStatus(response, raw);
-			throw new UpliftyError(
-				'upload',
-				`Supabase refused to sign a download for "${key}": ${status} ${message ?? raw.slice(0, 200)}`,
-				{ status, response: raw.slice(0, 500) },
-			);
-		}
+		if (!response.ok) throw this.refusal(`sign a download for "${key}"`, response, raw);
 
 		let signed: string | undefined;
 		try {
@@ -393,23 +371,19 @@ export class SupabaseStorage {
 
 		let response: Response;
 		try {
-			response = await fetch(url, { method: 'DELETE', headers: this.authHeader });
+			response = await providerFetch(url, { method: 'DELETE', headers: this.authHeader });
 		} catch (error) {
 			throw new UpliftyError('upload', `Could not reach Supabase Storage to delete "${key}"`, { cause: error });
 		}
 		if (response.ok) return;
 
 		const raw = await response.text().catch(() => '');
-		const { code, message } = parseError(raw);
-		const status = effectiveStatus(response, raw);
+		const { code } = parseError(raw);
 		// Already gone is the state the caller wanted. Supabase reports it as a
 		// wire-level 400 wrapping an inner 404 / NoSuchKey, so checking
-		// `response.status` alone made this throw.
-		if (status === 404 || code === 'NoSuchKey') return;
+		// `response.status` alone made this throw. A missing bucket is not that.
+		if (code !== 'NoSuchBucket' && (effectiveStatus(response, raw) === 404 || code === 'NoSuchKey')) return;
 
-		throw new UpliftyError('upload', `Failed to delete "${key}": ${status} ${message ?? response.statusText}`, {
-			status,
-			response: raw.slice(0, 500),
-		});
+		throw this.refusal(`delete "${key}"`, response, raw);
 	}
 }

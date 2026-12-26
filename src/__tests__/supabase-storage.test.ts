@@ -41,7 +41,7 @@ describe('SupabaseStorage config', () => {
 	});
 
 	it('refuses a bucket that could escape its path segment', () => {
-		expect(() => new SupabaseStorage({ ...base, bucket: '../other' })).toThrowError(/must not contain/);
+		expect(() => new SupabaseStorage({ ...base, bucket: '../other' })).toThrowError(/single path segment/);
 	});
 
 	it('accepts a self-hosted base URL', async () => {
@@ -273,5 +273,75 @@ describe('SupabaseStorage error envelopes', () => {
 		const error = await new SupabaseStorage(base).deleteObject('x.png').catch(e => e);
 		expect(error.code).toBe('upload');
 		expect(error.message).toContain('disk on fire');
+	});
+});
+
+describe('SupabaseStorage: auth, URLs and refusals on every method', () => {
+	const calls = {
+		ticket: (s: SupabaseStorage) => s.createUploadTicket(file),
+		download: (s: SupabaseStorage) => s.createDownloadUrl('cat.png'),
+		delete: (s: SupabaseStorage) => s.deleteObject('cat.png'),
+	};
+	const methods = Object.entries(calls);
+	const refuse = (status: number, body: string) =>
+		fetchMock.mockResolvedValueOnce(new Response(body, { status }));
+
+	it.each(methods)('%s: legacy JWT goes on authorization, sb_ keys on apikey only', async (_name, call) => {
+		fetchMock.mockImplementation(async () => okJson({ token: 't', signedURL: '/x' }));
+		await call(new SupabaseStorage(base));
+		expect(lastRequest().init.headers).toMatchObject({ authorization: 'Bearer service-role-key' });
+		expect(lastRequest().init.signal).toBeInstanceOf(AbortSignal);
+
+		// Not a JWT, so Supabase refuses it as a bearer token.
+		await call(new SupabaseStorage({ ...base, serviceRoleKey: 'sb_secret_abc' }));
+		expect(lastRequest().init.headers).toMatchObject({ apikey: 'sb_secret_abc' });
+		expect(lastRequest().init.headers).not.toHaveProperty('authorization');
+	});
+
+	it.each(methods)('%s: a rejected key is `config`, a server failure is `upload`', async (_name, call) => {
+		refuse(400, '{"statusCode":"403","message":"Invalid Compact JWS","code":"AccessDenied"}');
+		await expect(call(new SupabaseStorage(base))).rejects.toMatchObject({ code: 'config', status: 403 });
+		refuse(500, 'oops');
+		await expect(call(new SupabaseStorage(base))).rejects.toMatchObject({ code: 'upload', status: 500 });
+	});
+
+	it.each(methods)('%s: wraps a transport failure', async (_name, call) => {
+		fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
+		await expect(call(new SupabaseStorage(base))).rejects.toMatchObject({ name: 'UpliftyError', code: 'upload' });
+	});
+
+	it('returns the exact redeem and public URLs', async () => {
+		const token = makeToken(2_000_000_000);
+		const ticket = await new SupabaseStorage(base).createUploadTicket(file);
+		const root = 'https://abcdefgh.supabase.co/storage/v1/object';
+		expect(ticket.url).toBe(`${root}/upload/sign/media/cat.png?token=${encodeURIComponent(token)}`);
+		expect(ticket.publicUrl).toBe(`${root}/public/media/cat.png`);
+	});
+
+	it('refuses unsafe keys, bad lifetimes and a missing token', async () => {
+		const storage = new SupabaseStorage(base);
+		await expect(storage.createUploadTicket({ ...file, key: '../x' })).rejects.toThrow(/relative path/);
+		await expect(storage.createDownloadUrl('../x')).rejects.toThrow(/relative path/);
+		await expect(storage.createDownloadUrl('x', { expiresIn: Number.NaN })).rejects.toThrow(/positive integer/);
+		expect(fetchMock).not.toHaveBeenCalled();
+		fetchMock.mockResolvedValueOnce(okJson({}));
+		await expect(storage.createUploadTicket(file)).rejects.toThrow(/no token/);
+	});
+
+	it('lets a ticket override upsert', async () => {
+		await new SupabaseStorage({ ...base, upsert: true }).createUploadTicket({ ...file, upsert: false });
+		expect(lastRequest().init.headers).not.toHaveProperty('x-upsert');
+	});
+
+	it('does not report a delete from a missing bucket as done', async () => {
+		refuse(400, '{"statusCode":"404","message":"Bucket not found","code":"NoSuchBucket"}');
+		await expect(new SupabaseStorage(base).deleteObject('x')).rejects.toMatchObject({ code: 'upload', status: 404 });
+	});
+
+	it('refuses a bucket of "." and a url carrying a query string', () => {
+		expect(() => new SupabaseStorage({ ...base, bucket: '.' })).toThrow(/single path segment/);
+		expect(() => new SupabaseStorage({ serviceRoleKey: 'k', bucket: 'b', url: 'https://h/storage/v1?x=1' })).toThrow(
+			/query string/,
+		);
 	});
 });
