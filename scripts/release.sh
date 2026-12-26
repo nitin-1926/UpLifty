@@ -82,10 +82,10 @@ Flags:
   --skip-tests    Skip verification (typecheck / lint / tests / packaged smoke test).
   --stash         Auto-stash uncommitted changes for the release and pop them back
                   when done (even on failure). Releases only the committed subset.
-  --allow-dirty   Release with a dirty tree as-is (NOT recommended — uncommitted
-                  changes will NOT be in the tag or the published tarball).
   -y, --yes       Skip the confirmation prompt before committing and pushing.
   -h, --help      Show this help.
+
+Through npm, flags need a separator: npm run release -- patch --dry-run
 EOF
 }
 
@@ -94,7 +94,6 @@ EOF
 BUMP=""
 DRY_RUN=0
 SKIP_TESTS=0
-ALLOW_DIRTY=0
 AUTO_STASH=0
 ASSUME_YES=0
 LOCAL_PUBLISH=0
@@ -110,7 +109,6 @@ while [[ $# -gt 0 ]]; do
     --local-publish) LOCAL_PUBLISH=1 ;;
     --skip-tests) SKIP_TESTS=1 ;;
     --stash) AUTO_STASH=1 ;;
-    --allow-dirty) ALLOW_DIRTY=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
     patch|minor|major) [[ -z "$BUMP" ]] || fatal "version given twice: $BUMP and $1"; BUMP="$1" ;;
     v[0-9]*) fatal "drop the leading v: use ${1#v}, not $1" ;;
@@ -127,9 +125,15 @@ done
 
 [[ -n "$BUMP" ]] || { usage; exit 1; }
 
-if [[ "$AUTO_STASH" == "1" ]] && [[ "$ALLOW_DIRTY" == "1" ]]; then
-  fatal "--stash and --allow-dirty are mutually exclusive"
-fi
+# `npm run release patch --dry-run` never delivers --dry-run here: npm takes it as
+# its own option, and what you meant as a rehearsal runs for real. npm does leave
+# it in the environment, so refuse instead of guessing.
+for swallowed in dry_run yes stash skip_tests local_publish; do
+  var="npm_config_$swallowed"
+  if [[ -n "${!var:-}" ]]; then
+    fatal "npm swallowed --${swallowed//_/-}. Put a separator before the arguments: npm run release -- $BUMP --${swallowed//_/-}"
+  fi
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -158,7 +162,7 @@ pop_stash_on_exit() {
     ok "restored working tree from $stash_ref"
   else
     warn "stash pop was refused — your work is safe in $stash_ref"
-    warn "restore with: git checkout -- package.json package-lock.json && git stash pop --index $stash_ref"
+    warn "restore with: git checkout -- package.json package-lock.json && git stash pop $stash_ref"
   fi
   exit "$exit_code"
 }
@@ -211,7 +215,7 @@ preflight() {
 
   local node_major
   node_major="$(node -p "process.versions.node.split('.')[0]")"
-  (( node_major >= 18 )) || fatal "node >= 18 required, found $(node --version)"
+  (( node_major >= 20 )) || fatal "node >= 20 required, found $(node --version)"
   ok "node $(node --version)"
 
   local branch
@@ -230,8 +234,6 @@ preflight() {
       ok "stashed uncommitted changes as \"$STASH_LABEL\""
       [[ -z "$(git status --porcelain)" ]] \
         || fatal "working tree still dirty after stash — refusing to proceed"
-    elif [[ "$ALLOW_DIRTY" == "1" ]]; then
-      warn "working tree is dirty; --allow-dirty set (uncommitted changes will NOT ship)"
     else
       git status --short >&2
       fatal "working tree is not clean — commit what you want to release, then re-run with --stash to set the rest aside"
@@ -304,12 +306,15 @@ check_tag_unused() {
 
 check_version_unpublished() {
   local new="$1"
-  local published
-  published="$(npm view "$NPM_PACKAGE@$new" version 2>/dev/null || true)"
-  if [[ -n "$published" ]]; then
-    fatal "$NPM_PACKAGE@$new is already on the npm registry — npm versions are immutable, pick a new one"
-  fi
-  ok "$NPM_PACKAGE@$new is not yet on npm"
+  local code
+  # The per-version endpoint, for the reason given at registry_has_version. Only
+  # a 404 means free: an empty answer from a network failure used to pass too.
+  code="$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/$NPM_PACKAGE/$new" 2>/dev/null || true)"
+  case "$code" in
+    404) ok "$NPM_PACKAGE@$new is not yet on npm" ;;
+    200) fatal "$NPM_PACKAGE@$new is already on the npm registry — npm versions are immutable, pick a new one" ;;
+    *) fatal "could not ask npm whether $NPM_PACKAGE@$new exists (got '${code:-no answer}')" ;;
+  esac
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -396,8 +401,14 @@ push_all() {
   # main between the preflight fetch and now, would otherwise abort with a bare
   # git error and a local commit plus tag that block every re-run.
   if ! git push origin "$DEFAULT_BRANCH"; then
-    warn "undo with: git tag -d $tag && git reset --hard origin/$DEFAULT_BRANCH"
-    [[ "$LOCAL_PUBLISH" == "1" ]] && warn "NOTE: $NPM_PACKAGE@$1 is already live on npm; only the tag still needs pushing"
+    if [[ "$LOCAL_PUBLISH" == "1" ]]; then
+      warn "$NPM_PACKAGE@$1 is already live on npm, so do not undo anything. Finish with:"
+      warn "  git pull --rebase origin $DEFAULT_BRANCH && git tag -f -a $tag -m 'uplifty $tag' && git push origin $DEFAULT_BRANCH $tag"
+    else
+      # --keep, not --hard: with --stash your work is back in the tree by the time
+      # you read this, and --hard would destroy it.
+      warn "undo with: git tag -d $tag && git reset --keep origin/$DEFAULT_BRANCH"
+    fi
     fatal "could not push $DEFAULT_BRANCH"
   fi
   ok "pushed $DEFAULT_BRANCH"
@@ -411,7 +422,9 @@ push_all() {
     || date -u -v-60S +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
 
   if ! git push origin "$tag"; then
-    warn "undo with: git tag -d $tag"
+    # The bump is already on main, so deleting the tag and re-running would skip
+    # a version. The tag is fine; it only needs to arrive.
+    warn "finish with: git push origin $tag"
     fatal "could not push $tag"
   fi
   ok "pushed $tag — CI takes over from here"
@@ -424,8 +437,8 @@ push_all() {
 # Asks the registry about ONE version.
 #
 # Deliberately not `npm view`. Every `npm view` fetches the package's full
-# packument, and that document is served through a CDN that has been observed
-# holding a stale copy for the better part of an hour after a publish. A version
+# packument, and what this machine sees of it can lag: a CDN cache, or a security
+# proxy that hides versions younger than some age (Aikido does). A version
 # can therefore be genuinely live while `npm view` still reports the previous
 # one - which made this function poll to its 900s timeout and warn about a
 # release that had already succeeded. The per-version endpoint is not cached
@@ -458,7 +471,7 @@ confirm_live() {
       # While that is still stale, installs of this version fail with ETARGET
       # even though nothing is wrong - say so rather than let it look broken.
       if [[ "$(npm view "$NPM_PACKAGE" version 2>/dev/null || true)" != "$new" ]]; then
-        warn "the cached packument still lists an older version as latest"
+        warn "npm on this machine still lists an older version as latest (a cache, or a proxy hiding new versions)"
         info "'npm install $NPM_PACKAGE@$new' may fail with ETARGET for a few more minutes"
         info "nothing to fix - do NOT re-publish or re-push the tag while this is true"
       fi
@@ -536,6 +549,17 @@ wait_for_staged_release() {
   if [[ -n "$run_id" && "$run_id" != "null" ]]; then
     info "found workflow run $run_id — streaming..."
     if ! gh run watch "$run_id" --exit-status; then
+      # A dropped connection exits non-zero too. Telling someone to delete the tag
+      # while the run is still staging would put two runs on one version.
+      local conclusion
+      conclusion="$(gh run view "$run_id" --json conclusion --jq '.conclusion // ""' 2>/dev/null || true)"
+      if [[ -z "$conclusion" ]]; then
+        warn "lost contact with run $run_id before it finished; it may well still succeed"
+        warn "resume with: gh run watch $run_id --exit-status && npm stage list $NPM_PACKAGE"
+        fatal "release outcome unknown — do NOT delete the tag"
+      fi
+    fi
+    if [[ "${conclusion:-success}" != "success" ]]; then
       printf '\n%s  Recovery:%s\n' "$C_BOLD" "$C_RESET" >&2
       printf '    gh run view %s --log-failed\n' "$run_id" >&2
       printf '    git push --delete origin %s && git tag -d %s\n' "$tag" "$tag" >&2
@@ -582,6 +606,7 @@ wait_for_staged_release() {
   npm stage approve "$stage_id" \
     || fatal "approval failed — the version is still staged; retry 'npm stage approve $stage_id'"
   ok "approved"
+  APPROVAL_PENDING=0
 
   confirm_live "$new" || true
 }
