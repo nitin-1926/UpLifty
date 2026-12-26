@@ -79,14 +79,9 @@ export const useUpload = (options: UpliftyOptions): UseUploadResult => {
 			// rather than replacing it. Replacing it meant `abort()` and the
 			// unmount cleanup silently controlled nothing whenever a caller
 			// passed their own signal.
-			if (externalSignal) {
-				if (externalSignal.aborted) controller.abort();
-				else externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
-			}
-
-			// Constructed per call rather than memoized: it is a pure object with
-			// no I/O, and this makes stale options structurally impossible.
-			const client = new Uplifty(optionsRef.current);
+			const onExternalAbort = (): void => controller.abort();
+			if (externalSignal?.aborted) controller.abort();
+			else externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
 			// Every write after the first await must check this. Starting a new
 			// upload aborts the previous one, whose rejection then lands a
@@ -102,6 +97,11 @@ export const useUpload = (options: UpliftyOptions): UseUploadResult => {
 			}
 
 			try {
+				// Constructed per call rather than memoized: it is a pure object with
+				// no I/O, and this makes stale options structurally impossible. Inside
+				// the try because it throws on bad options, and `isUploading` is
+				// already true by now.
+				const client = new Uplifty(optionsRef.current);
 				const value = await operation(client, controller.signal, p => {
 					if (isCurrent()) setProgressEvent(p);
 				});
@@ -116,6 +116,8 @@ export const useUpload = (options: UpliftyOptions): UseUploadResult => {
 			} finally {
 				if (isCurrent()) setIsUploading(false);
 				if (controllerRef.current === controller) controllerRef.current = null;
+				// `once` only cleans up if it fires; a page-long signal never does.
+				externalSignal?.removeEventListener('abort', onExternalAbort);
 			}
 		},
 		[],
