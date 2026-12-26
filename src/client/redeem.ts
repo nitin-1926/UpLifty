@@ -10,8 +10,10 @@ import type { ProgressEvent as UpliftyProgressEvent, UploadTicket } from '../typ
 export interface RedeemOptions {
 	onProgress?: (progress: UpliftyProgressEvent) => void;
 	signal?: AbortSignal;
-	/** Abort the request if it stalls this long, in ms. 0 disables. Default 0. */
+	/** Abort the request if it takes longer than this, in ms. 0 disables. Default 0. */
 	timeout?: number;
+	/** Send even if the ticket looks expired by the local clock. */
+	ignoreExpiry?: boolean;
 }
 
 const percentOf = (loaded: number, total: number): number =>
@@ -30,7 +32,7 @@ const buildFormData = (ticket: UploadTicket, file: Blob): FormData => {
 	}
 	// Providers sniff the format from the part's filename, so send a real one.
 	// A Blob has no `name`; fall back to the last segment of the key.
-	const fileName = (file as File).name || ticket.key.split('/').pop() || 'upload';
+	const fileName = (file as File).name || ticket.key?.split('/').pop() || 'upload';
 	form.append(ticket.fileField ?? 'file', file, fileName);
 	return form;
 };
@@ -45,7 +47,7 @@ export const redeemTicket = (
 	file: Blob,
 	options: RedeemOptions = {},
 ): Promise<{ etag?: string }> => {
-	const { onProgress, signal, timeout = 0 } = options;
+	const { onProgress, signal, timeout = 0, ignoreExpiry = false } = options;
 	const isMultipart = ticket.method === 'POST';
 
 	return new Promise((resolve, reject) => {
@@ -57,7 +59,7 @@ export const redeemTicket = (
 		// Fail with something actionable rather than letting the provider return
 		// an opaque 403. This is retryable, and the retry path fetches a fresh
 		// ticket - which matters when `getTicket` returns a cached one.
-		if (ticket.expiresAt <= Date.now()) {
+		if (!ignoreExpiry && ticket.expiresAt <= Date.now()) {
 			reject(new UpliftyError('expired', 'Upload ticket expired before the upload started'));
 			return;
 		}
@@ -93,17 +95,27 @@ export const redeemTicket = (
 
 		if (onProgress) {
 			xhr.upload.onprogress = event => {
-				const total = event.lengthComputable ? event.total : file.size;
-				onProgress({ loaded: event.loaded, total, percent: percentOf(event.loaded, total) });
+				const wire = event.lengthComputable ? event.total : file.size;
+				const percent = percentOf(event.loaded, wire);
+				// A multipart body is bigger than the file. Reported in file bytes, so
+				// the count does not drop when the final tick below arrives.
+				if (isMultipart) {
+					onProgress({ loaded: Math.round((file.size * percent) / 100), total: file.size, percent });
+				} else {
+					onProgress({ loaded: event.loaded, total: wire, percent });
+				}
 			};
 		}
 
 		xhr.onload = () => {
 			cleanup();
 			if (xhr.status >= 200 && xhr.status < 300) {
+				// Resolved before the callback, which is the caller's code: if it threw
+				// first, the bytes would be stored and this promise never settle. The
+				// caller's continuation still runs after it, as a microtask.
+				resolve({ etag: xhr.getResponseHeader('ETag')?.replace(/"/g, '') ?? undefined });
 				// Reported separately from onprogress: some browsers skip the final tick.
 				onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
-				resolve({ etag: xhr.getResponseHeader('ETag')?.replace(/"/g, '') ?? undefined });
 				return;
 			}
 			reject(
