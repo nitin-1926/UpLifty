@@ -24,7 +24,10 @@ export interface UpliftyOptions {
 	retryDelay?: number;
 	/** Parallel uploads in `uploadAll`. Default 3. */
 	concurrency?: number;
-	/** Per-request timeout in ms. 0 disables. Default 0. */
+	/**
+	 * Time allowed for each request in ms - the ticket request and the upload are
+	 * timed separately. 0 disables. Default 0.
+	 */
 	timeout?: number;
 	/**
 	 * Reject oversized files before uploading. This is a UX convenience only -
@@ -56,6 +59,9 @@ export interface UploadAllOptions extends Omit<UploadOptions, 'onProgress'> {
 const isRetryable = (error: unknown, ticket?: UploadTicket): boolean => {
 	if (!isUpliftyError(error)) return false;
 	if (error.code === 'aborted' || error.code === 'validation' || error.code === 'config') return false;
+	// We got a ticket and the browser refused to use it (malformed URL, illegal
+	// header). Another one from the same source will be just as unusable.
+	if (error.code === 'ticket' && ticket) return false;
 	// No status means the request never landed - a network blip, worth retrying.
 	if (error.status === undefined) return true;
 	// A 403 is normally a deliberate refusal, so retrying the same request is
@@ -85,6 +91,65 @@ const wait = (ms: number, signal?: AbortSignal): Promise<void> =>
 		signal?.addEventListener('abort', onAbort, { once: true });
 	});
 
+/**
+ * Runs `task`, but settles as soon as the caller aborts or `timeout` elapses -
+ * even if the task never does. A custom resolver cannot be cancelled, only
+ * abandoned, and without this `abort()` did nothing until it chose to finish.
+ */
+const withDeadline = <T>(
+	task: (signal: AbortSignal) => Promise<T>,
+	timeout: number,
+	signal?: AbortSignal,
+): Promise<T> =>
+	new Promise((resolve, reject) => {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cleanup = (): void => {
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', onAbort);
+		};
+		const stop = (error: UpliftyError): void => {
+			// Here too, because an abandoned task may never settle.
+			cleanup();
+			// Rejected before aborting, so this error wins over the task's own.
+			reject(error);
+			controller.abort();
+		};
+		const onAbort = (): void => stop(new UpliftyError('aborted', 'Upload aborted'));
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
+		signal?.addEventListener('abort', onAbort, { once: true });
+		// Above 2^31-1 a timer fires at once, which would turn `Infinity` into 1ms.
+		if (timeout > 0 && timeout < 2 ** 31) {
+			timer = setTimeout(
+				() => stop(new UpliftyError('ticket', `Ticket request timed out after ${timeout}ms`)),
+				timeout,
+			);
+		}
+		void task(controller.signal)
+			.then(resolve, reject)
+			.finally(cleanup);
+	});
+
+/**
+ * Without this, a resolver that returned `{ error: 'nope' }` reached
+ * `xhr.open(undefined, undefined)`, which does not throw: it sends the file to
+ * your own origin, and a 2xx from there counted as a successful upload.
+ */
+const assertTicket = (ticket: UploadTicket, source: string, status?: number): UploadTicket => {
+	if (!ticket?.url || !ticket.method) {
+		throw new UpliftyError('ticket', `${source} returned a malformed ticket (missing url or method)`, { status });
+	}
+	return ticket;
+};
+
+/** `??` lets NaN through, and NaN makes every bound below silently false. */
+const assertNotNaN = (name: string, value?: number): void => {
+	if (Number.isNaN(value)) throw new UpliftyError('config', `${name} is NaN`);
+};
+
 // `isContentTypeAllowed` is imported from ../mime rather than duplicated: the
 // client check must agree with the server's exactly, or a file passes here and
 // is rejected there.
@@ -102,6 +167,9 @@ export class Uplifty {
 		if (!options?.getTicket) {
 			throw new UpliftyError('config', 'Uplifty requires `getTicket`: an endpoint URL or a resolver function');
 		}
+		for (const name of ['retries', 'retryDelay', 'concurrency', 'timeout', 'maxSize'] as const) {
+			assertNotNaN(name, options[name]);
+		}
 		this.options = options;
 	}
 
@@ -111,34 +179,56 @@ export class Uplifty {
 		return typeof headers === 'function' ? headers() : headers;
 	}
 
-	/** Fetches a ticket, either from the configured endpoint or the supplied resolver. */
-	private async requestTicket(request: TicketRequest, signal?: AbortSignal): Promise<UploadTicket> {
-		const { getTicket } = this.options;
+	/**
+	 * Gets a ticket from whichever source is configured. `timeout` covers only our
+	 * own fetch: a resolver cannot be cancelled, so timing one out would call it
+	 * again while the first call was still minting.
+	 */
+	private requestTicket(request: TicketRequest, signal?: AbortSignal): Promise<UploadTicket> {
+		const { getTicket, timeout = 0 } = this.options;
+		return withDeadline(
+			ticketSignal =>
+				typeof getTicket === 'function'
+					? this.callResolver(getTicket, request)
+					: this.fetchTicket(getTicket, request, ticketSignal),
+			typeof getTicket === 'function' ? 0 : timeout,
+			signal,
+		);
+	}
 
-		if (typeof getTicket === 'function') {
-			try {
-				return await getTicket(request);
-			} catch (error) {
-				if (isUpliftyError(error)) throw error;
-				throw new UpliftyError('ticket', `getTicket failed: ${(error as Error)?.message ?? error}`, {
-					cause: error,
-				});
-			}
+	private async callResolver(resolver: TicketResolver, request: TicketRequest): Promise<UploadTicket> {
+		let ticket: UploadTicket;
+		try {
+			ticket = await resolver(request);
+		} catch (error) {
+			if (isUpliftyError(error)) throw error;
+			throw new UpliftyError('ticket', `getTicket failed: ${(error as Error)?.message ?? error}`, {
+				cause: error,
+			});
+		}
+		// No status, so this is retried: `fetch(url).then(r => r.json())` without an
+		// `ok` check resolves to an error body, which may well be a passing 503.
+		return assertTicket(ticket, 'getTicket');
+	}
+
+	private async fetchTicket(endpoint: string, request: TicketRequest, signal: AbortSignal): Promise<UploadTicket> {
+		let headers: Record<string, string>;
+		try {
+			headers = await this.resolveHeaders();
+		} catch (error) {
+			throw new UpliftyError('ticket', `headers() failed: ${(error as Error)?.message ?? error}`, { cause: error });
 		}
 
 		let response: Response;
 		try {
-			response = await fetch(getTicket, {
+			response = await fetch(endpoint, {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json', ...(await this.resolveHeaders()) },
+				headers: { 'Content-Type': 'application/json', ...headers },
 				body: JSON.stringify(request),
 				signal,
 			});
 		} catch (error) {
-			if ((error as Error)?.name === 'AbortError') {
-				throw new UpliftyError('aborted', 'Upload aborted');
-			}
-			throw new UpliftyError('ticket', `Could not reach the ticket endpoint at ${getTicket}`, { cause: error });
+			throw new UpliftyError('ticket', `Could not reach the ticket endpoint at ${endpoint}`, { cause: error });
 		}
 
 		if (!response.ok) {
@@ -148,16 +238,21 @@ export class Uplifty {
 			});
 		}
 
-		const ticket = (await response.json()) as UploadTicket;
-		if (!ticket?.url || !ticket?.method) {
-			// Carries the 2xx status so `isRetryable` sees a non-retryable code.
-			// The endpoint answered successfully with the wrong shape - that is a
-			// bug in your handler, and it will be just as wrong on the next try.
-			throw new UpliftyError('ticket', 'Ticket endpoint returned a malformed ticket (missing url or method)', {
-				status: response.status,
+		let ticket: UploadTicket;
+		try {
+			ticket = (await response.json()) as UploadTicket;
+		} catch (error) {
+			// Typically a login page served with a 200. The status makes it
+			// non-retryable; a connection lost mid-body has none, so that is retried.
+			throw new UpliftyError('ticket', 'Ticket endpoint did not return JSON', {
+				status: error instanceof SyntaxError ? response.status : undefined,
+				cause: error,
 			});
 		}
-		return ticket;
+		// Carries the 2xx status so `isRetryable` sees a non-retryable code. The
+		// endpoint answered successfully with the wrong shape - that is a bug in
+		// your handler, and it will be just as wrong on the next try.
+		return assertTicket(ticket, 'Ticket endpoint', response.status);
 	}
 
 	private precheck(file: File, contentType: string): void {
@@ -190,6 +285,12 @@ export class Uplifty {
 		const retries = Math.max(0, this.options.retries ?? 2);
 		let ticket: UploadTicket | undefined;
 		let lastError: unknown;
+		// Set once a ticket has looked expired. If the replacement is a different
+		// one, it is sent without consulting the local clock: a device running fast
+		// would otherwise reject every fresh ticket, although storage would accept
+		// it. The same URL again means a cached ticket, which really is expired.
+		let expiredUrl: string | undefined;
+		const distrustClock = ({ url }: UploadTicket): boolean => expiredUrl !== undefined && url !== expiredUrl;
 
 		for (let attempt = 0; attempt <= retries; attempt++) {
 			if (attempt > 0) {
@@ -202,7 +303,8 @@ export class Uplifty {
 				// outside, so `isRetryable` classified `ticket` errors as
 				// retryable while nothing could ever act on that. A ticket
 				// already in hand is reused unless it is close to expiry.
-				if (!ticket || Date.now() >= ticket.expiresAt - 5_000) {
+				if (!ticket || (!distrustClock(ticket) && Date.now() >= ticket.expiresAt - 5_000)) {
+					ticket = undefined;
 					ticket = await this.requestTicket(request, signal);
 				}
 
@@ -210,6 +312,7 @@ export class Uplifty {
 					onProgress,
 					signal,
 					timeout: this.options.timeout,
+					ignoreExpiry: distrustClock(ticket),
 				});
 				return {
 					key: ticket.key,
@@ -221,6 +324,7 @@ export class Uplifty {
 				};
 			} catch (error) {
 				lastError = error;
+				if (isUpliftyError(error) && error.code === 'expired') expiredUrl = ticket?.url;
 				if (!isRetryable(error, ticket)) throw error;
 				// Anything that indicts the ticket itself invalidates it, so the
 				// next attempt mints a fresh one rather than replaying a dead URL.
@@ -253,6 +357,7 @@ export class Uplifty {
 		const { onProgress, onFileProgress, onFileComplete, signal, metadata } = options;
 		if (files.length === 0) return [];
 
+		assertNotNaN('concurrency', options.concurrency);
 		const limit = Math.max(1, options.concurrency ?? this.options.concurrency ?? 3);
 		const results = new Array<UploadResult>(files.length);
 
@@ -282,6 +387,7 @@ export class Uplifty {
 		// picking up more files. Without it, `Promise.all` would report the
 		// error while the remaining workers kept uploading in the background.
 		let aborted = false;
+		let firstError: unknown;
 
 		const worker = async (): Promise<void> => {
 			while (cursor < files.length && !aborted) {
@@ -306,21 +412,21 @@ export class Uplifty {
 					emitOverall();
 					onFileComplete?.(index, result);
 				} catch (error) {
+					// A sibling can fail too while winding down; report the one
+					// that actually stopped the batch.
+					if (!aborted) firstError = error;
 					aborted = true;
-					throw error;
+					return;
 				}
 			}
 		};
 
-		// allSettled, not all: `Promise.all` rejects the moment one worker fails,
-		// while its siblings are still finishing a file. That made the contract
-		// documented above false - a sibling's `onFileComplete` fired after the
-		// caller had already seen the throw, so cleanup code could not see it.
-		// Waiting for every worker to wind down (the `aborted` flag stops them
-		// picking up more) means all callbacks precede the rethrow.
-		const settled = await Promise.allSettled(Array.from({ length: Math.min(limit, files.length) }, worker));
-		const failure = settled.find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
-		if (failure) throw failure.reason;
+		// Workers record a failure rather than rejecting, so this waits for every
+		// one of them to wind down (the `aborted` flag stops them picking up more).
+		// If one rejected here, a sibling's `onFileComplete` would fire after the
+		// caller had already seen the throw, and cleanup code would miss that file.
+		await Promise.all(Array.from({ length: Math.min(limit, files.length) }, worker));
+		if (aborted) throw firstError;
 		return results;
 	}
 }
