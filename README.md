@@ -69,13 +69,13 @@ The package ships as three separate entry points, and that boundary is enforced 
 ```mermaid
 flowchart TB
     subgraph browser ["🌐 Browser bundle"]
-        C["<b>uplifty</b><br/>Uplifty client<br/><i>3.9 kB gzipped</i>"]
-        R["<b>uplifty/react</b><br/>useUpload hook<br/><i>4.7 kB gzipped</i>"]
+        C["<b>uplifty</b><br/>Uplifty client<br/><i>4.8 kB gzipped</i>"]
+        R["<b>uplifty/react</b><br/>useUpload hook<br/><i>5.6 kB gzipped</i>"]
         R --> C
     end
 
     subgraph server ["🔒 Server / edge only"]
-        SV["<b>uplifty/server</b><br/>S3 + SigV4 signer<br/><i>5.5 kB gzipped</i>"]
+        SV["<b>uplifty/server</b><br/>S3 + SigV4 signer<br/><i>4.2 kB gzipped</i>"]
         K["🔑 accessKeyId<br/>🔑 secretAccessKey"]
         SV -.holds.-> K
     end
@@ -105,7 +105,7 @@ Zero runtime dependencies. Works in Node 20+, Bun, Deno, Cloudflare Workers, Ver
 
 ```ts
 // app/api/upload/route.ts  (Next.js App Router)
-import { S3 } from 'uplifty/server';
+import { S3, isUpliftyError } from 'uplifty/server';
 
 const storage = new S3({
 	accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
@@ -113,7 +113,8 @@ const storage = new S3({
 	region: 'us-east-1',
 	bucket: 'my-app-uploads',
 	maxSize: 10 * 1024 * 1024,
-	allowedContentTypes: ['image/*', 'application/pdf'],
+	// Not `image/*`: that also admits SVG, which can carry script.
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
 });
 
 export async function POST(request: Request) {
@@ -122,16 +123,21 @@ export async function POST(request: Request) {
 
 	const { fileName, contentType, size } = await request.json();
 
-	const ticket = await storage.createUploadTicket({
-		fileName,
-		contentType,
-		size,
-		// Scopes the key to this user. Note it REPLACES any instance-level
-		// `prefix` rather than nesting inside it.
-		prefix: `users/${session.userId}/`,
-	});
-
-	return Response.json(ticket);
+	try {
+		const ticket = await storage.createUploadTicket({
+			fileName,
+			contentType,
+			size,
+			// Scopes the key to this user. Note it REPLACES any instance-level
+			// `prefix` rather than nesting inside it.
+			prefix: `users/${session.userId}/`,
+		});
+		return Response.json(ticket);
+	} catch (error) {
+		// A file your limits refuse is a 400. Anything else is yours to see in the logs.
+		if (!isUpliftyError(error) || error.code !== 'validation') throw error;
+		return Response.json({ error: error.message }, { status: 400 });
+	}
 }
 ```
 
@@ -164,7 +170,10 @@ export function UploadButton() {
 			<input
 				type="file"
 				disabled={isUploading}
-				onChange={e => e.target.files?.[0] && upload(e.target.files[0])}
+				onChange={e => {
+					const file = e.target.files?.[0];
+					if (file) upload(file).catch(() => {}); // `error` below already has it
+				}}
 			/>
 			{isUploading && (
 				<>
@@ -186,12 +195,12 @@ That is the whole integration. [Connecting a real S3 bucket](docs/aws-s3-setup.m
 | ------------------------ | ---------------------------------------------------------------------------------------------------------- |
 | **Never proxies bytes**  | Files go browser → storage. Your server handles a few hundred bytes of JSON per upload.                      |
 | **Credentials stay put** | Secret keys exist only in `uplifty/server`, which is unreachable from the browser entry point.               |
-| **Real enforcement**     | `content-type` and `content-length` are bound into the signature — the provider rejects mismatches, not you. |
+| **Real enforcement**     | `content-type` and `content-length` are bound into the signature — the provider rejects mismatches, not you. ([Not for the two non-S3 adapters.](docs/providers.md#non-s3-providers)) |
 | **Progress and cancel**  | Byte-accurate progress via XHR, `AbortSignal` cancellation, per-file and aggregate.                          |
 | **Retries**              | Exponential backoff on transient failures, with automatic ticket refresh when one expires mid-retry.         |
 | **Concurrency**          | `uploadAll` runs a bounded worker pool and stops dispatching on the first failure.                           |
 | **Ten backends**         | One signer, [eight S3-compatible providers](docs/providers.md) — S3, R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase — plus [Cloudflare Images and Supabase's native API](docs/providers.md#non-s3-providers), which trade signature-bound limits for transforms and row-level security. |
-| **Genuinely small**      | 3.9 kB gzipped in the browser, zero dependencies, tree-shakeable, ESM + CJS.                                  |
+| **Genuinely small**      | 4.8 kB gzipped in the browser, zero dependencies, tree-shakeable, ESM + CJS.                                  |
 | **Runs anywhere**        | WebCrypto only — Node, Bun, Deno, Workers, Edge. No `aws-sdk`, no Node built-ins.                             |
 
 ## Providers
@@ -213,7 +222,7 @@ Full configuration for each — including which credentials to generate and wher
 | -------------------------------------------------- | --------------------------------------------------------------------------- |
 | **[Getting started](docs/getting-started.md)**      | A complete working integration, from install to first uploaded file.        |
 | **[Connect an S3 bucket](docs/aws-s3-setup.md)**    | Bucket, IAM user, least-privilege policy, CORS, and verification. Start here. |
-| **[Providers](docs/providers.md)**                  | Setup for all eight backends, with the gotchas each one has.                 |
+| **[Providers](docs/providers.md)**                  | Setup for all ten backends, with the gotchas each one has.                   |
 | **[API reference](docs/api.md)**                    | Every option, method, type, and error code.                                 |
 | **[Architecture](docs/architecture.md)**            | Why it is built this way, and how the signing actually works.               |
 | **[Recipes](docs/recipes.md)**                      | Image galleries, drag-and-drop, private files, post-upload processing.       |
@@ -226,7 +235,7 @@ Runnable examples live in [`examples/`](examples/) — [vanilla JS](examples/van
 
 ## Security model in one paragraph
 
-A ticket is a capability: it authorises **one** upload, of **one** declared size and content type, to **one** object key, for a **short** window. Your server decides all four before signing, which is where your real access control belongs. Client-side `maxSize` and `allowedContentTypes` are UX conveniences — anyone can bypass them. The server-side equivalents are the enforcement, because they are bound into the signature and checked by the storage provider itself. Full detail in [SECURITY.md](SECURITY.md).
+A ticket is a capability: it authorises writing **one** object key, with **one** declared size and content type, for a **short** window. Within that window it can be redeemed more than once, always to the same key. Your server decides all four before signing, which is where your real access control belongs. Client-side `maxSize` and `allowedContentTypes` are UX conveniences — anyone can bypass them. The server-side equivalents are the enforcement, because they are bound into the signature and checked by the storage provider itself. That binding exists for `S3` and its presets; `CloudflareImages` and `SupabaseStorage` check at mint time only. Full detail in [SECURITY.md](SECURITY.md).
 
 ## Runtime support
 
