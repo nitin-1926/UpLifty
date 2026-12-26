@@ -8,6 +8,53 @@ Newest entry first.
 
 ## Log
 
+### 2026-12-27 — The allowlist checked a prefix of what it signed
+
+**Context.** A review of the whole codebase, six reviewers in parallel, every finding reproduced before it was fixed.
+
+**The bug that mattered.** `isContentTypeAllowed` split on `;` and compared the first part. The full string went into the signature and onto the object. Browsers split `Content-Type` on commas and obey the last valid type, so `image/png;x=x,text/html` is an image to us and a page to Chrome.
+
+**Rejected: refusing every comma.** It is the obvious fix and I had it planned. `MediaRecorder` emits `video/webm;codecs=vp8,opus`, so it would have broken every in-browser recorder. Also rejected: a strict media-type grammar, for the same value. Instead each comma-separated part containing a `/` must itself be allowed, which over-reads quoted strings on purpose: a false refusal costs an error message, a false pass costs an XSS.
+
+**How it was checked.** Not by reasoning about the MIME spec. 1,482 generated values were served to headless Chrome, recording which ones ran a script. The old check accepted 492 of those that executed; the new one accepts none.
+
+**Lesson.** Validate the exact bytes you emit, not a normalised piece of them.
+
+### 2026-12-27 — "npm serves a stale packument" was a proxy on my own laptop
+
+**Context.** For five months the scripts, the workflow and my notes explained slow-appearing releases as npm's CDN holding a stale package document. 2.1.0 was still missing from `npm view` a day after publishing, and its tarball returned 403.
+
+**The cause.** The 403 carried `server: Aikido Endpoint Protection Proxy`, and the certificate for registry.npmjs.org was issued by it. Endpoint protection on the work laptop blocks packages below a minimum age and removes them from the version list. npm was fine. The July delay was probably the same thing; it can no longer be checked.
+
+**What stays.** Asking the per-version endpoint is still right, whatever the reason the list lags. Only the explanation was wrong.
+
+**Lesson.** The earlier diagnosis rested on `cf-cache-status: HIT`, a header the proxy passes through. Look at who answered, meaning the `server` header and the certificate issuer, before blaming the other end.
+
+### 2026-12-27 — Tests that passed with the feature deleted
+
+**Context.** The testing reviewer mutated the source and ran the suite. Joining signed headers with the wrong separator, sorting the query backwards, dropping multipart progress: all survived.
+
+**Why.** The AWS vector covers a GET with one header, which is the one request this library never makes for an upload. Several client tests asserted `<= 2` where only `2` proves parallelism, or aborted before the XHR existed.
+
+**Decision.** One test writes out the canonical request for a realistic PUT by hand and signs it with `node:crypto`. The size budgets went up with the fixes (browser 4.1 kB to 4.8 kB): ticket validation and deadlines are most of it, and worth the bytes.
+
+### 2026-12-27 — The fixes needed their own review
+
+**Context.** With every test green, a fresh reviewer ran 2.1.0 and the new code side by side on the same inputs. It found regressions the suite could not, because I had written both.
+
+**What it caught.** `timeout: Infinity` became a 1 ms timer. A cached, dead ticket was now sent instead of reported as `expired`. A timed-out resolver was called again while the first call was still minting. `key: null` threw. And the changelog blamed 2.1.0 for a bug it did not have.
+
+**Decision.** `timeout` stays off custom resolvers: we cannot cancel one, only duplicate it.
+
+**Lesson.** For a patch release, the useful test is the old version and the new one on the same input, not the new one against my idea of correct.
+
+### 2026-12-27 — Things the review raised and I left alone
+
+- **`prefix` guards only when the server sets it.** Overriding it per ticket is documented behaviour, and refusing would break callers. The docs that spread a request body were the real defect.
+- **`expiresIn` out of range is `config` on S3 but `validation` on the others**, and `createDownloadUrl` takes a number on one and an object on another. Both are inconsistent; both are API changes, so not a patch release.
+- **Supabase 403 is `config` even for a row-level-security refusal.** The status cannot tell a bad key from a denied user. Documented instead of guessed.
+- **`--allow-dirty` is gone from the release script.** It promised uncommitted work would not ship, then ran the build from that tree. `--stash` does what it claimed.
+
 ### 2026-12-09 — Standing up a real Supabase found three bugs my 20 tests could not
 
 **Context.** The Supabase adapter had 20 passing tests, all stubbing `fetch`. The advisor's challenge was blunt and correct: those tests prove my *reading* of the source, nothing more. So I ran `supabase/storage-api` 1.106.1 against `postgres:17` locally and pointed the adapter at it.
