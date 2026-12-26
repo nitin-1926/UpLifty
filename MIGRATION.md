@@ -29,7 +29,7 @@ If your 1.x usage was only ever server-side, you were not exposed — but 2.0 is
 | -------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | One class, used in the browser, holding secrets    | Two halves: `uplifty/server` holds secrets, `uplifty` runs in the browser holding none |
 | Bytes uploaded through the AWS SDK in the browser  | Bytes go directly to storage via a presigned URL                                       |
-| `@aws-sdk/*` dependencies (~2 MB)                  | Zero dependencies (3.9 kB gzipped in the browser)                                      |
+| `@aws-sdk/*` dependencies (~2 MB)                  | Zero dependencies (4.8 kB gzipped in the browser)                                      |
 | `StorageType` enum, `S3StorageConfig`              | Provider classes and presets: `S3`, `R2`, `Spaces`, `Supabase`, …                      |
 | AWS S3 only                                        | 8 S3-compatible providers                                                              |
 | No cancel, no retry, unused `maxConcurrentUploads` | `AbortSignal`, retry with backoff, working concurrency limit                           |
@@ -57,7 +57,7 @@ Create a ticket endpoint. This is the piece 1.x did not have.
 
 ```ts
 // app/api/upload/route.ts
-import { S3 } from 'uplifty/server';
+import { S3, isUpliftyError } from 'uplifty/server';
 
 const storage = new S3({
 	accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
@@ -65,19 +65,25 @@ const storage = new S3({
 	region: 'us-east-1',
 	bucket: 'my-bucket',
 	maxSize: 10 * 1024 * 1024,
-	allowedContentTypes: ['image/*'],
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp'],
 });
 
 export async function POST(request: Request) {
 	const session = await auth();
 	if (!session) return new Response('Unauthorized', { status: 401 });
 
-	return Response.json(
-		await storage.createUploadTicket({
-			...(await request.json()),
-			prefix: `users/${session.userId}/`,
-		}),
-	);
+	// Name the fields. Spreading the body would let a client send its own `key`,
+	// `expiresIn` or `metadata`, all of which the server trusts.
+	const { fileName, contentType, size } = await request.json();
+
+	try {
+		return Response.json(
+			await storage.createUploadTicket({ fileName, contentType, size, prefix: `users/${session.userId}/` }),
+		);
+	} catch (error) {
+		if (!isUpliftyError(error) || error.code !== 'validation') throw error;
+		return Response.json({ error: error.message }, { status: 400 });
+	}
 }
 ```
 
@@ -160,7 +166,7 @@ A `Network error during upload` with no HTTP status means this step was missed.
 | `S3StorageProvider`                                                                                 | `S3` from `uplifty/server`.                                                                                                                    |
 | `getConfig()`                                                                                       | Gone.                                                                                                                                          |
 | `generateUniqueId`, `sanitizeFileName`, `guessMimeType`, `getFileExtension`, `getDestinationFolder` | Gone from the public surface. Key generation is internal — read `ticket.key` instead of predicting it. `guessContentType` is exported from `uplifty`. The folder-routing helper is gone. |
-| Server-side `.upload(file)` — you hold the bytes                                                    | Mint a ticket and redeem it with `fetch`. Four lines, and it keeps the key generation and validation. See **[server-side uploads](docs/server-side-uploads.md)**.                                     |
+| Server-side `.upload(file)` — you hold the bytes                                                    | Mint a ticket and redeem it with `fetch`. Four lines, and it keeps the key generation and validation. See **[server-side uploads](https://github.com/nitin-1926/UpLifty/blob/main/docs/server-side-uploads.md)**.                                     |
 
 ### Note on automatic folders
 
@@ -168,7 +174,7 @@ A `Network error during upload` with no HTTP status means this step was missed.
 
 ```ts
 const prefix = contentType.startsWith('image/') ? 'images/' : 'files/';
-await storage.createUploadTicket({ ...body, prefix });
+await storage.createUploadTicket({ fileName, contentType, size, prefix });
 ```
 
 Existing objects are untouched — only new uploads land differently.
