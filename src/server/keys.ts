@@ -38,6 +38,14 @@ export const sanitizeFileName = (fileName: string): string => {
  * Called on every key, including caller-supplied ones.
  */
 export const assertSafeKey = (key: string): void => {
+	if (typeof key !== 'string') {
+		throw new UpliftyError('validation', 'Object key must be a string');
+	}
+	// An unpaired surrogate has no UTF-8 encoding: it would be signed as U+FFFD,
+	// addressing a different object than the key we return.
+	if (/\p{Surrogate}/u.test(key)) {
+		throw new UpliftyError('validation', 'Object key must be well-formed Unicode');
+	}
 	// S3 measures keys in UTF-8 bytes, not characters, so a 1024-character key
 	// of accented text is 2048 bytes and gets rejected at the provider with a
 	// message that names neither the limit nor the key.
@@ -79,6 +87,28 @@ export const generateKey = (fileName: string, prefix = ''): string => {
 	const normalizedPrefix = prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix;
 	const key = `${normalizedPrefix}${crypto.randomUUID()}-${sanitizeFileName(fileName)}`;
 	assertSafeKey(key);
+	return key;
+};
+
+/**
+ * The key a ticket is minted for: the caller's own, or a generated one.
+ *
+ * A generated key is inside the prefix by construction; an explicit one has to
+ * prove it. That stops a client-chosen `key` landing in another tenant's folder,
+ * but only while `prefix` itself is yours. Spread a request body into the ticket
+ * options and the body can replace the prefix too - so never do that.
+ */
+export const resolveKey = (options: { key?: string | null; fileName: string; prefix: string }): string => {
+	const { key, fileName, prefix } = options;
+	if (key == null) return generateKey(fileName, prefix);
+	assertSafeKey(key);
+	const normalized = prefix && !prefix.endsWith('/') ? `${prefix}/` : prefix;
+	if (!key.startsWith(normalized)) {
+		throw new UpliftyError(
+			'validation',
+			`Explicit key "${key}" must start with the configured prefix "${normalized}". Never build a key from unvalidated client input.`,
+		);
+	}
 	return key;
 };
 

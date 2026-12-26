@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { guessContentType, isContentTypeAllowed } from '../mime';
 import { S3 } from '../server';
-import { assertSafeKey, sanitizeFileName } from '../server/keys';
+import { assertSafeKey, resolveKey, sanitizeFileName } from '../server/keys';
 import { presign } from '../server/sigv4';
 
 const credentials = {
@@ -216,5 +216,14 @@ describe('content-type allowlist cannot be smuggled past (2.1.1)', () => {
 	it('still accepts the comma MediaRecorder puts in a codecs list', () => {
 		expect(isContentTypeAllowed('video/webm;codecs=vp8,opus', ['video/webm'])).toBe(true);
 		expect(isContentTypeAllowed('video/webm;codecs=vp8,opus', ['video/*'])).toBe(true);
+	});
+});
+
+describe('resolveKey: the prefix is a folder, not a string prefix', () => {
+	it('does not let users/4 reach users/42', () => {
+		expect(() => resolveKey({ key: 'users/42/a.png', fileName: 'a', prefix: 'users/4' })).toThrow(/must start with/);
+		// `null`, as a nullable database column gives you, means "generate one".
+		expect(resolveKey({ key: null, fileName: 'a.png', prefix: 'users/4' })).toMatch(/^users\/4\/.+-a\.png$/);
+		expect(resolveKey({ key: 'users/4/a.png', fileName: 'a', prefix: 'users/4' })).toBe('users/4/a.png');
 	});
 });
