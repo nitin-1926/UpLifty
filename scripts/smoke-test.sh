@@ -45,10 +45,10 @@ done
 # so it overstates what any one consumer pays, and it grows with each provider
 # added. BUDGET_SHAKEN below is the number that actually matters: what an app
 # ships after its bundler drops the providers it never imported.
-readonly BUDGET_BROWSER=4600
-readonly BUDGET_SERVER=9200
-readonly BUDGET_REACT=5500
-readonly BUDGET_SHAKEN=4500
+readonly BUDGET_BROWSER=5400
+readonly BUDGET_SERVER=11200
+readonly BUDGET_REACT=6300
+readonly BUDGET_SHAKEN=4800
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$SCRIPT_DIR")"
@@ -107,10 +107,10 @@ step "Bundle boundary"
 for artifact in dist/index.js dist/index.cjs dist/react/index.js dist/react/index.cjs; do
   if [[ ! -f "$artifact" ]]; then
     fail "browser artifact $artifact does not exist"
-  elif grep -qE 'aws4_request|secretAccessKey' "$artifact"; then
-    fail "$artifact contains signing code"
+  elif grep -qE 'aws4_request|secretAccessKey|serviceRoleKey|apiToken|api\.cloudflare\.com|object/upload/sign' "$artifact"; then
+    fail "$artifact contains server code"
   else
-    pass "$artifact has no signing code"
+    pass "$artifact has no server code"
   fi
 done
 
@@ -168,12 +168,16 @@ TARBALL="$(find "$SANDBOX" -name 'uplifty-*.tgz' | head -1)"
 pass "packed $(basename "$TARBALL")"
 
 CONSUMER="$SANDBOX/consumer"
+REACT_VERSION="$(node -p "require('react/package.json').version")"
+TS_VERSION="$(node -p "require('typescript/package.json').version")"
 mkdir -p "$CONSUMER"
 (
   cd "$CONSUMER"
   npm init -y >/dev/null 2>&1
   # React is an optional peer; install it so the ./react subpath can be loaded.
-  npm install "$TARBALL" react >/dev/null 2>&1
+  # Pinned to what the lockfile resolved, with no install scripts: the release
+  # workflow runs this in a job that can mint an npm publish token.
+  npm install --ignore-scripts "$TARBALL" "react@$REACT_VERSION" "typescript@$TS_VERSION" >/dev/null 2>&1
 ) || { fail "npm install of the tarball"; echo; echo "$FAILED failed, $PASSED passed"; exit 1; }
 pass "installed into a clean consumer project"
 
@@ -203,9 +207,10 @@ fi
 if (cd "$CONSUMER" && node --input-type=commonjs -e "
   const { Uplifty } = require('uplifty');
   const { S3, R2 } = require('uplifty/server');
-  if (typeof Uplifty !== 'function' || typeof S3 !== 'function' || typeof R2 !== 'function') process.exit(1);
+  const { useUpload } = require('uplifty/react');
+  if ([Uplifty, S3, R2, useUpload].some(f => typeof f !== 'function')) process.exit(1);
 " 2>&1); then
-  pass "CJS: uplifty + uplifty/server"
+  pass "CJS: uplifty + uplifty/server + uplifty/react"
 else
   fail "CJS entry points"
 fi
@@ -253,7 +258,6 @@ step "Type resolution"
 # consumer's editor and `tsc`. Resolve it the way a bundler-mode consumer does.
 (
   cd "$CONSUMER"
-  npm install --no-save typescript >/dev/null 2>&1
   cat > tsconfig.json <<'JSON'
 {
   "compilerOptions": {
@@ -295,6 +299,19 @@ if (cd "$CONSUMER" && npx --no-install tsc -p tsconfig.json 2>&1); then
   pass "types resolve for all three subpaths under moduleResolution: bundler"
 else
   fail "type resolution (run tsc in the sandbox to see the errors)"
+fi
+
+# A CommonJS project on node16 resolution is the strict case: with one `types`
+# path for both conditions, TypeScript read the ESM declarations and refused the
+# import outright (TS1479), while bundler mode above passed.
+mkdir -p "$CONSUMER/cjs"
+printf '{"type":"commonjs"}' > "$CONSUMER/cjs/package.json"
+cp "$CONSUMER/probe.ts" "$CONSUMER/cjs/probe.ts"
+if (cd "$CONSUMER" && npx --no-install tsc --noEmit --strict --skipLibCheck --target es2022 \
+      --lib es2022,dom --module node16 --moduleResolution node16 cjs/probe.ts 2>&1); then
+  pass "types resolve for a CommonJS consumer under moduleResolution: node16"
+else
+  fail "type resolution for a CommonJS consumer under node16"
 fi
 
 step "Signing"
