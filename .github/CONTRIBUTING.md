@@ -8,7 +8,7 @@ Thanks for helping out. This is a small, deliberately minimal library — the ba
 git clone https://github.com/nitin-1926/UpLifty.git
 cd UpLifty
 npm install
-npm run check   # typecheck + lint + tests
+npm run check   # typecheck + lint + unit tests
 ```
 
 Requires Node 20+.
@@ -17,12 +17,16 @@ Requires Node 20+.
 | ----------------------- | -------------------------- |
 | `npm test`              | Run the suite once         |
 | `npm run test:watch`    | Watch mode                 |
-| `npm run test:coverage` | Coverage report            |
 | `npm run typecheck`     | `tsc --noEmit`             |
 | `npm run lint`          | ESLint                     |
 | `npm run format`        | Prettier                   |
 | `npm run build`         | Build to `dist/` with tsup |
-| `npm run check`         | Everything CI runs         |
+| `npm run check`         | Typecheck, lint, unit tests |
+| `npm run smoke`         | Builds, packs, and tests the real tarball |
+| `npm run s3:up`         | Starts a local S3 server in Docker and prints the variables the next command needs |
+| `npm run test:integration` | Live round trip against it |
+
+CI runs `check`, `smoke` and the integration suite.
 
 ## Project shape
 
@@ -30,14 +34,17 @@ Requires Node 20+.
 src/
 ├── types.ts          UploadTicket contract — shared by both halves
 ├── errors.ts         UpliftyError and its stable codes
-├── mime.ts           Content-type guessing
+├── mime.ts           Content-type guessing and the allowlist check
 ├── client/           Browser half. Zero dependencies. Never imports server/
 │   ├── index.ts      Uplifty class: tickets, retry, concurrency
 │   └── redeem.ts     XHR upload with progress and abort
 ├── server/           Server half. Holds credentials. Never imported by client/
 │   ├── sigv4.ts      AWS SigV4 presigning via WebCrypto
 │   ├── s3.ts         S3 provider
-│   ├── presets.ts    Per-vendor configuration
+│   ├── presets.ts    Per-vendor S3 configuration
+│   ├── cloudflare-images.ts, supabase-storage.ts   Non-S3 providers
+│   ├── validate.ts   Checks shared by every provider
+│   ├── http.ts       fetch with a deadline
 │   └── keys.ts       Key generation and validation
 ├── react/            useUpload hook. react is an optional peer dependency
 └── __tests__/
@@ -100,6 +107,22 @@ Prettier and ESLint are configured; run `npm run format` before pushing. Beyond 
 5. Open the PR and describe what changed and why. Link the issue if there is one.
 
 Small, focused PRs get reviewed quickly. A PR that reformats half the repo alongside a one-line fix does not.
+
+## Releasing
+
+For the maintainer. CI builds and stages the package; a human approves it with 2FA. No npm token exists anywhere, so none can leak.
+
+1. Get the work onto `main` with a `CHANGELOG.md` section for the new version, and CI green.
+2. `npm login`, then `npm run release -- patch` (or `minor`, `major`, `X.Y.Z`). The `--` matters: without it npm swallows flags such as `--dry-run`.
+3. The script verifies, bumps, tags and pushes. The tag runs `release.yml`, which stages the tarball. Nobody can install it yet.
+4. Approve it from a real terminal: `npm stage list uplifty`, then `npm stage approve <stage-id>`. It asks for a 2FA code, so it fails with `EOTP` anywhere without a TTY; `--otp=<code>` also works.
+
+Things that have gone wrong before:
+
+- **`npm view` can lag behind reality** — a CDN cache, or a security proxy that hides new versions (see DEVLOG, 2026-12-27). The answer that counts is `https://registry.npmjs.org/uplifty/<version>`: 200 means published. Never delete or re-push a tag because `npm view` looks old.
+- **The trusted publisher on npmjs.com must read `nitin-1926/UpLifty`, workflow `release.yml`.** The match is case-sensitive, and a mismatch surfaces as an unhelpful 404 or 401.
+- **`npm whoami` failing right after `npm login`** means a stale token in `~/.npmrc`: `npm config delete //registry.npmjs.org/:_authToken`, then log in again.
+- **New scripts need their executable bit in git**, not just on disk: `git update-index --chmod=+x scripts/<name>.sh`.
 
 ## Reporting bugs
 
