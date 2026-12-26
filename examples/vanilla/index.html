@@ -49,7 +49,7 @@
 			const uplifty = new Uplifty({
 				getTicket: '/api/upload',
 				maxSize: 10 * 1024 * 1024, // mirrors the server, for instant feedback
-				allowedContentTypes: ['image/*', 'application/pdf'],
+				allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
 			});
 
 			const [fileInput, cancelButton, bar, errorEl, resultEl] = ['file', 'cancel', 'bar', 'error', 'result'].map(

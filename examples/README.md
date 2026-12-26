@@ -34,4 +34,4 @@ export S3_BUCKET=my-bucket
 export S3_REGION=us-east-1
 ```
 
-Use an IAM user scoped to `s3:PutObject` on that one bucket. Do not use a root key.
+Use an IAM user scoped to `s3:PutObject` on that one bucket, plus `s3:GetObject` for the Express example's download route. Do not use a root key.
