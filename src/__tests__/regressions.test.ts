@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { guessContentType, isContentTypeAllowed } from '../mime';
-import { S3 } from '../server';
+import { Backblaze, R2, S3, Spaces, Supabase, Wasabi } from '../server';
 import { assertSafeKey, resolveKey, sanitizeFileName } from '../server/keys';
 import { presign } from '../server/sigv4';
 
@@ -216,6 +216,45 @@ describe('content-type allowlist cannot be smuggled past (2.1.1)', () => {
 	it('still accepts the comma MediaRecorder puts in a codecs list', () => {
 		expect(isContentTypeAllowed('video/webm;codecs=vp8,opus', ['video/webm'])).toBe(true);
 		expect(isContentTypeAllowed('video/webm;codecs=vp8,opus', ['video/*'])).toBe(true);
+	});
+});
+
+describe('tenant-supplied config cannot choose the host (2.1.1)', () => {
+	const evil = 'evil.example/x';
+	it.each([
+		['S3 region', () => new S3({ ...credentials, region: evil, bucket: 'my-bucket' })],
+		['R2 accountId', () => R2({ ...credentials, accountId: evil, bucket: 'my-bucket' })],
+		['Spaces region', () => Spaces({ ...credentials, region: evil, bucket: 'my-bucket' })],
+		['Backblaze region', () => Backblaze({ ...credentials, region: evil, bucket: 'my-bucket' })],
+		['Wasabi region', () => Wasabi({ ...credentials, region: evil, bucket: 'my-bucket' })],
+		['Supabase projectRef', () => Supabase({ ...credentials, projectRef: evil, region: 'x', bucket: 'my-bucket' })],
+	])('%s', (_name, make) => {
+		expect(make).toThrow(/only letters, digits, dots and hyphens/);
+	});
+});
+
+describe('server: values that fail silently or raw (2.1.1)', () => {
+	it('refuses maxSize: NaN instead of removing the limit', async () => {
+		const unlimited = new S3({ ...credentials, region: 'us-east-1', bucket: 'my-bucket', maxSize: Number(undefined) });
+		await expect(unlimited.createUploadTicket({ ...png, size: 5e9 })).rejects.toMatchObject({ code: 'config' });
+	});
+
+	it('answers non-string JSON fields with a validation error, not a TypeError', async () => {
+		for (const bad of [{ fileName: 123 }, { contentType: ['image/png'] }]) {
+			await expect(s3.createUploadTicket({ ...png, ...(bad as object) })).rejects.toMatchObject({
+				code: 'validation',
+			});
+		}
+	});
+
+	it('refuses header values that clients cannot send as the UTF-8 we would sign', async () => {
+		await expect(s3.createUploadTicket({ ...png, metadata: { author: 'José' } })).rejects.toThrow(/must be ASCII/);
+		await expect(s3.createUploadTicket({ ...png, contentType: 'text/plain; name=é' })).rejects.toThrow(/ASCII/);
+	});
+
+	it('refuses a key with an unpaired surrogate, but not an emoji', () => {
+		expect(() => assertSafeKey('a\ud800b')).toThrow(/well-formed Unicode/);
+		expect(() => assertSafeKey('a😀b')).not.toThrow();
 	});
 });
 

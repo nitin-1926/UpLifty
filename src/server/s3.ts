@@ -1,8 +1,16 @@
 import { UpliftyError } from '../errors';
 import type { UploadTicket } from '../types';
-import { assertSafeKey, generateKey } from './keys';
+import { providerFetch } from './http';
+import { assertSafeKey, resolveKey } from './keys';
 import { presign, uriEncode } from './sigv4';
-import { CONTROL_CHARS, validateUpload } from './validate';
+import {
+	CONTROL_CHARS,
+	NON_ASCII,
+	assertHostPart,
+	assertHttpUrl,
+	assertPathBucket,
+	validateUpload,
+} from './validate';
 
 /** Headers a browser sets itself and refuses to let scripts override. */
 const BROWSER_CONTROLLED_HEADERS = new Set(['host', 'content-length']);
@@ -27,13 +35,15 @@ export interface S3Options {
 	endpoint?: string;
 	/**
 	 * Use `endpoint/bucket/key` instead of `bucket.endpoint/key`.
-	 * Required by MinIO, Cloudflare R2 and Supabase.
+	 * Required by MinIO, Cloudflare R2 and Supabase. Automatic for AWS buckets
+	 * whose name contains a dot, which fail TLS any other way.
 	 */
 	forcePathStyle?: boolean;
 	/**
 	 * Base URL objects are publicly readable at, e.g. a CDN domain. When omitted
 	 * the canonical object URL is used, which will 403 on a private bucket - use
-	 * `createDownloadUrl()` for those.
+	 * `createDownloadUrl()` for those. Cloudflare R2 has no such canonical URL,
+	 * so there `publicUrl` stays undefined on the ticket unless you set this.
 	 */
 	publicUrl?: string;
 	/** Default key prefix for generated keys, e.g. `uploads/`. */
@@ -90,7 +100,8 @@ export interface CreateUploadTicketOptions {
  * await fetch(ticket.url, { method: 'PUT', headers: ticket.headers, body: bytes });
  * ```
  *
- * See `docs/server-side-uploads.md` for the full recipe and the ways `size` bites.
+ * See https://github.com/nitin-1926/UpLifty/blob/HEAD/docs/server-side-uploads.md
+ * for the full recipe and the ways `size` bites.
  */
 export class S3 {
 	private readonly options: Required<Pick<S3Options, 'region' | 'bucket' | 'expiresIn' | 'prefix'>> & S3Options;
@@ -100,33 +111,26 @@ export class S3 {
 		if (missing.length > 0) {
 			throw new UpliftyError('config', `S3 requires: ${missing.join(', ')}`);
 		}
+		if (options.endpoint !== undefined) {
+			assertHttpUrl('endpoint', options.endpoint);
+		} else {
+			assertHostPart('region', options.region);
+		}
 		// The bucket is concatenated into a hostname, so an unvalidated one is a
 		// way to redirect a signed request somewhere else entirely - and
 		// `deleteObject` makes that a request your server actually sends. This
 		// only matters when the bucket is tenant-supplied, which is exactly what
 		// "bring your own bucket" products do.
-		if (!BUCKET_PATTERN.test(options.bucket)) {
+		//
+		// A path-style endpoint keeps the bucket out of the host, and providers
+		// there have looser rules: `user_avatars` is a valid Supabase bucket.
+		if (options.endpoint !== undefined && options.forcePathStyle) {
+			assertPathBucket(options.bucket);
+		} else if (!BUCKET_PATTERN.test(options.bucket)) {
 			throw new UpliftyError(
 				'config',
 				`bucket "${options.bucket}" is not a valid S3 bucket name (lowercase letters, digits, dots and hyphens; 3-63 characters)`,
 			);
-		}
-		if (options.endpoint !== undefined) {
-			let parsed: URL;
-			try {
-				parsed = new URL(options.endpoint);
-			} catch {
-				throw new UpliftyError('config', `endpoint is not a valid URL: "${options.endpoint}"`);
-			}
-			if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-				throw new UpliftyError(
-					'config',
-					'endpoint must not carry credentials, a query string, or a fragment',
-				);
-			}
-			if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-				throw new UpliftyError('config', `endpoint must be http or https, got "${parsed.protocol}"`);
-			}
 		}
 		// Not `{ expiresIn: 900, ...options }`: a spread lets an explicit
 		// `expiresIn: undefined` overwrite the default, which the `Required<>`
@@ -146,44 +150,33 @@ export class S3 {
 	private resolveTarget(key: string): { host: string; protocol: string; path: string; objectUrl: string } {
 		const { bucket, region, endpoint, forcePathStyle } = this.options;
 
+		// Already validated in the constructor; this cannot throw. The scheme is
+		// carried through, because rewriting `http://` to `https://` breaks every
+		// local MinIO. AWS China lives under its own domain suffix.
+		const base = new URL(endpoint ?? `https://s3.${region}.amazonaws.com${region.startsWith('cn-') ? '.cn' : ''}`);
+		// Supabase's S3 endpoint lives under /storage/v1/s3, so keep the base path.
+		const basePath = base.pathname.replace(/\/+$/, '');
+
+		// AWS's wildcard certificate covers one label, so a bucket with a dot in it
+		// can never pass TLS as a subdomain and has to be addressed by path.
+		const pathStyle = forcePathStyle || (!endpoint && bucket.includes('.'));
+		const host = pathStyle ? base.host : `${bucket}.${base.host}`;
+		const path = pathStyle ? `${basePath}/${bucket}/${key}` : `${basePath}/${key}`;
+
 		// The signed path is percent-encoded, so the plain-text object URL has to
 		// be too. Otherwise a key containing `#` or `?` silently addresses a
 		// different object than the one that was signed.
-		const encodedKey = uriEncode(key, false);
-
-		if (!endpoint) {
-			// AWS S3, virtual-hosted style.
-			const host = `${bucket}.s3.${region}.amazonaws.com`;
-			return { host, protocol: 'https:', path: `/${key}`, objectUrl: `https://${host}/${encodedKey}` };
-		}
-
-		// Already validated in the constructor; this cannot throw.
-		const parsed = new URL(endpoint);
-		// Carry the scheme through. Dropping it silently rewrote `http://` to
-		// `https://`, which broke every local MinIO setup with a TLS error that
-		// pointed nowhere near the cause.
-		const scheme = parsed.protocol;
-		// Supabase's S3 endpoint lives under /storage/v1/s3, so keep the base path.
-		const basePath = parsed.pathname.replace(/\/+$/, '');
-
-		if (forcePathStyle) {
-			const path = `${basePath}/${bucket}/${key}`;
-			return {
-				host: parsed.host,
-				protocol: scheme,
-				path,
-				objectUrl: `${scheme}//${parsed.host}${basePath}/${bucket}/${encodedKey}`,
-			};
-		}
-		const host = `${bucket}.${parsed.host}`;
-		const path = `${basePath}/${key}`;
-		return { host, protocol: scheme, path, objectUrl: `${scheme}//${host}${basePath}/${encodedKey}` };
+		return { host, protocol: base.protocol, path, objectUrl: `${base.protocol}//${host}${uriEncode(path, false)}` };
 	}
 
 	/** Where an object is publicly readable, given the configured CDN base. */
-	private resolvePublicUrl(key: string, objectUrl: string): string {
+	private resolvePublicUrl(key: string, objectUrl: string): string | undefined {
 		const { publicUrl } = this.options;
-		if (!publicUrl) return objectUrl;
+		if (!publicUrl) {
+			// R2 never serves the public from its API host, only from r2.dev or a
+			// custom domain, so this URL would be broken even for a public bucket.
+			return new URL(objectUrl).host.endsWith('.r2.cloudflarestorage.com') ? undefined : objectUrl;
+		}
 		return `${publicUrl.replace(/\/+$/, '')}/${uriEncode(key, false)}`;
 	}
 
@@ -208,6 +201,12 @@ export class S3 {
 					`metadata value for "${name}" must not contain control characters`,
 				);
 			}
+			if (NON_ASCII.test(value)) {
+				throw new UpliftyError(
+					'validation',
+					`metadata value for "${name}" must be ASCII; wrap it in encodeURIComponent() and decode it on read`,
+				);
+			}
 		}
 	}
 
@@ -227,23 +226,7 @@ export class S3 {
 		const { fileName, contentType, size, metadata } = options;
 		const expiresIn = options.expiresIn ?? this.options.expiresIn;
 		const prefix = options.prefix ?? this.options.prefix;
-		const key = options.key ?? generateKey(fileName, prefix);
-		assertSafeKey(key);
-
-		// Defence in depth against the most damaging way to misuse this API:
-		// spreading a request body straight into these options, which lets a
-		// client name any `key` it likes and overwrite another tenant's object.
-		// A generated key is inside the prefix by construction; an explicit one
-		// has to prove it.
-		if (options.key !== undefined && prefix) {
-			const normalized = prefix.endsWith('/') ? prefix : `${prefix}/`;
-			if (!key.startsWith(normalized)) {
-				throw new UpliftyError(
-					'validation',
-					`Explicit key "${key}" must start with the configured prefix "${normalized}". Never build a key from unvalidated client input.`,
-				);
-			}
-		}
+		const key = resolveKey({ key: options.key, fileName, prefix });
 
 		const { host, protocol, path, objectUrl } = this.resolveTarget(key);
 
@@ -330,16 +313,26 @@ export class S3 {
 		// one that can throw a raw TypeError on DNS/TLS/offline failures.
 		let response: Response;
 		try {
-			response = await fetch(url, { method: 'DELETE' });
+			// Not followed: a redirect would let whoever runs a tenant-supplied
+			// endpoint bounce this request to an address inside your network.
+			response = await providerFetch(url, { method: 'DELETE', redirect: 'manual' });
 		} catch (error) {
 			throw new UpliftyError('upload', `Could not reach storage to delete "${key}"`, { cause: error });
 		}
-		// S3 returns 204 on success, and also on deleting something absent.
-		if (!response.ok && response.status !== 404) {
-			throw new UpliftyError('upload', `Failed to delete "${key}": ${response.status} ${response.statusText}`, {
-				status: response.status,
-				response: (await response.text().catch(() => '')).slice(0, 500),
-			});
-		}
+		if (response.ok) return;
+
+		// S3 returns 204 for an absent object, but some compatible servers say 404,
+		// which is also the state the caller wanted. A missing *bucket* is a 404
+		// too, and calling that a success would report every delete as done while
+		// the objects sit in the bucket you meant.
+		// The tag, not the bare word: S3 echoes the key back in the same body.
+		const raw = await response.text().catch(() => undefined);
+		if (response.status === 404 && raw !== undefined && !raw.includes('<Code>NoSuchBucket</Code>')) return;
+		const redirected = response.status >= 300 && response.status < 400 ? ' (redirects are not followed)' : '';
+		throw new UpliftyError(
+			'upload',
+			`Failed to delete "${key}": ${response.status} ${response.statusText}${redirected}`,
+			{ status: response.status, response: raw?.slice(0, 500) },
+		);
 	}
 }
