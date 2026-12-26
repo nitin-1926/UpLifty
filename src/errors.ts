@@ -1,7 +1,8 @@
 /**
  * Machine-readable failure categories. Stable across versions - branch on these
- * rather than on message text. Each is defined in docs/api.md#error-codes,
- * alongside whether it is worth retrying.
+ * rather than on message text. Each is defined, alongside whether
+ * it is worth retrying, in
+ * https://github.com/nitin-1926/UpLifty/blob/HEAD/docs/api.md#error-codes
  */
 export type UpliftyErrorCode = 'aborted' | 'validation' | 'ticket' | 'upload' | 'expired' | 'config';
 
