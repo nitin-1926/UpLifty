@@ -43,7 +43,7 @@ export function Dropzone() {
 				e.preventDefault();
 				setIsOver(false);
 				const files = Array.from(e.dataTransfer.files);
-				if (files.length) void uploadAll(files);
+				if (files.length) uploadAll(files).catch(() => {}); // the hook's `error` has it
 			}}
 			style={{
 				border: `2px dashed ${isOver ? '#4a90d9' : '#ccc'}`,
@@ -78,7 +78,7 @@ export function Gallery() {
 	const [items, setItems] = useState<Item[]>([]);
 	const { uploadAll } = useUpload({
 		getTicket: '/api/upload',
-		allowedContentTypes: ['image/*'],
+		allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp'],
 	});
 
 	const add = async (files: File[]) => {
@@ -94,12 +94,12 @@ export function Gallery() {
 				setItems(prev => prev.map(i => (i.id === staged[index].id ? { ...i, percent } : i))),
 			onFileComplete: (index, result) =>
 				setItems(prev => prev.map(i => (i.id === staged[index].id ? { ...i, key: result.key, percent: 100 } : i))),
-		});
+		}).catch(() => {}); // the hook's `error` has it; finished items keep their key
 	};
 
 	return (
 		<>
-			<input type="file" multiple accept="image/*" onChange={e => add(Array.from(e.target.files ?? []))} />
+			<input type="file" multiple accept="image/png,image/jpeg,image/webp" onChange={e => add(Array.from(e.target.files ?? []))} />
 			<div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, 120px)', gap: 8 }}>
 				{items.map(item => (
 					<figure key={item.id} style={{ opacity: item.key ? 1 : 0.6 }}>
@@ -127,11 +127,12 @@ const storage = new S3({
 	/* … */
 });
 
-export async function GET(_req: Request, { params }: { params: { id: string } }) {
+export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
 	const session = await auth();
 	if (!session) return new Response('Unauthorized', { status: 401 });
 
-	const file = await db.file.findUnique({ where: { id: params.id } });
+	const { id } = await params;
+	const file = await db.file.findUnique({ where: { id } });
 	if (!file || file.ownerId !== session.user.id) {
 		// 404 rather than 403 — a 403 confirms the file exists.
 		return new Response('Not found', { status: 404 });
@@ -147,6 +148,8 @@ export async function GET(_req: Request, { params }: { params: { id: string } })
 ```
 
 The browser follows the redirect to storage and caches the image; your server handled one tiny request. Keep the window short — anyone with the resulting URL can read the object until it expires.
+
+This check is only as good as `file.key`. If the browser told you that key after uploading, verify it starts with that user's prefix before saving the row; otherwise a user can save someone else's key under their own name and read it here.
 
 ## Confirming uploads server-side
 
@@ -164,7 +167,9 @@ const ticket = await storage.createUploadTicket({
 });
 ```
 
-Add a lifecycle rule expiring `tmp/` after one day. Abandoned uploads clean themselves up. On confirmation, verify the object exists and record it.
+Add a lifecycle rule expiring `tmp/` after one day. Abandoned uploads clean themselves up. On confirmation, verify the object exists, copy it to its permanent key, and record that.
+
+Pin what you verified. A ticket works until it expires, so the client can replace the staged object after your check. Pass the ETag you inspected as `CopySourceIfMatch` on the copy, and the copy fails if the bytes changed.
 
 **Option B — react to storage events.** S3 event notifications → SQS/Lambda, or R2 event notifications → a Worker. The provider tells you what actually landed, so the client is never the source of truth. More setup, but exact.
 
@@ -210,15 +215,7 @@ export async function POST(request: Request) {
 
 	const { fileName, contentType, size } = await request.json();
 
-	const used = await db.file.aggregate({
-		where: { ownerId: session.user.id },
-		_sum: { size: true },
-	});
 	const quota = 1024 * 1024 * 1024; // 1 GB
-
-	if ((used._sum.size ?? 0) + size > quota) {
-		return Response.json({ error: 'Storage quota exceeded' }, { status: 413 });
-	}
 
 	const ticket = await storage.createUploadTicket({
 		fileName,
@@ -226,11 +223,32 @@ export async function POST(request: Request) {
 		size,
 		prefix: `users/${session.user.id}/`,
 	});
+
+	// Count the ticket now, not when the upload is confirmed. Otherwise a user can
+	// collect any number of tickets first, each of which fits on its own.
+	const reserved = await db.$transaction(
+		async tx => {
+			const used = await tx.file.aggregate({
+				where: { ownerId: session.user.id },
+				_sum: { size: true },
+			});
+			if ((used._sum.size ?? 0) + size > quota) return false;
+			await tx.file.create({
+				data: { key: ticket.key, ownerId: session.user.id, size, status: 'pending' },
+			});
+			return true;
+		},
+		{ isolationLevel: 'Serializable' }, // two requests must not both see the old total
+	);
+
+	if (!reserved) return Response.json({ error: 'Storage quota exceeded' }, { status: 413 });
 	return Response.json(ticket);
 }
 ```
 
-Because `size` is bound into the signature, a client that lies about it cannot then upload more — the provider rejects the mismatch. That is what makes a quota check at ticket time trustworthy rather than advisory.
+Mark the row complete when the upload is confirmed, and delete pending rows once their ticket has expired and no object exists.
+
+With `S3` and its presets, `size` is bound into the signature, so a client that lies about it cannot then upload more — the provider rejects the mismatch. That is what makes a quota check at ticket time trustworthy rather than advisory. The non-S3 adapters have no such binding; use the provider's own limits there.
 
 ## Replacing an existing file
 
@@ -273,7 +291,12 @@ For genuinely huge files — multi-gigabyte video — a single PUT with no resum
 
 ## Testing against MinIO
 
-Real integration tests, no cloud account.
+Real integration tests, no cloud account. Uplifty does not create buckets, so make one after starting the server:
+
+```bash
+docker compose -f docker-compose.test.yml exec minio sh -c \
+  'mc alias set local http://localhost:9000 minioadmin minioadmin && mc mb local/test'
+```
 
 ```yaml
 # docker-compose.test.yml
@@ -337,7 +360,7 @@ export const storage = R2({
 	bucket: process.env.R2_BUCKET!,
 	publicUrl: process.env.CDN_URL,
 	maxSize: 25 * 1024 * 1024,
-	allowedContentTypes: ['image/*', 'application/pdf'],
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
 });
 
 /** Every app gets the same limits and the same key layout. */
