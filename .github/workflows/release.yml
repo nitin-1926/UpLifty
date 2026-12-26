@@ -34,12 +34,12 @@ jobs:
 
             # `npm stage` landed in npm 11, and the Node 22 runner image still
             # bundles npm 10.9 — so without this, staging fails with
-            # `Unknown command: "stage"`. Pin the major here rather than relying
-            # on whatever npm the Node image happens to ship, and assert the
-            # subcommand exists before the release depends on it.
+            # `Unknown command: "stage"`. Pinned exactly: a floating range would
+            # run whatever was published to npm today, in the one job that holds
+            # `id-token: write`. Assert the subcommand exists before relying on it.
             - name: Install an npm that has `npm stage`
               run: |
-                  npm install -g npm@^11
+                  npm install -g npm@11.16.0 --ignore-scripts
                   npm --version
                   npm stage --help >/dev/null 2>&1 \
                     || { echo "::error::this npm has no 'stage' subcommand"; exit 1; }
@@ -71,9 +71,8 @@ jobs:
             # straight to cutting the GitHub release.
             #
             # Asked via the per-version endpoint rather than `npm view`. Every
-            # `npm view` fetches the full packument, which is served through a
-            # CDN that has been seen holding a stale copy for the better part of
-            # an hour after a publish. Using it here would report an
+            # `npm view` fetches the full packument, which can come from
+            # a cache and lag a publish. Using it here would report an
             # already-published version as absent, stage it again, and fail on
             # an immutable-version error.
             - name: Is this version already published?
@@ -104,12 +103,14 @@ jobs:
             # because provenance signs successfully first.
             - name: Assert nothing is shadowing the OIDC exchange
               run: |
-                  token="$(npm config get //registry.npmjs.org/:_authToken 2>/dev/null || true)"
-                  case "$token" in
-                    ''|undefined|null) echo "No explicit auth token configured — OIDC will be used." ;;
-                    *) echo "::error::An npm _authToken is configured; it overrides trusted publishing. Check for registry-url on setup-node, an NPM_TOKEN env var, or a committed .npmrc."
-                       exit 1 ;;
-                  esac
+                  # Not `npm config get`: npm refuses to print a protected option and
+                  # exits 1, so that check reported all-clear with a token present.
+                  if [ -n "${NODE_AUTH_TOKEN:-}${NPM_TOKEN:-}" ] \
+                    || grep -qs '_authToken' .npmrc "$HOME/.npmrc" "${NPM_CONFIG_USERCONFIG:-/dev/null}"; then
+                    echo "::error::An npm _authToken is configured; it overrides trusted publishing. Check for registry-url on setup-node, an NPM_TOKEN env var, or a committed .npmrc."
+                    exit 1
+                  fi
+                  echo "No explicit auth token configured — OIDC will be used."
 
             # `stage publish`, not `publish`. This uploads the tarball to a
             # staging queue where NOBODY can install it, and defers the 2FA
