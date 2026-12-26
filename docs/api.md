@@ -29,7 +29,7 @@ const uplifty = new Uplifty({ getTicket: '/api/upload' });
 | `retries`             | `number`                                         | `2`     | Retries after a transient failure.                                                                    |
 | `retryDelay`          | `number`                                         | `500`   | Base backoff in ms, doubled each attempt.                                                             |
 | `concurrency`         | `number`                                         | `3`     | Parallel uploads in `uploadAll`.                                                                      |
-| `timeout`             | `number`                                         | `0`     | Per-request timeout in ms. `0` disables.                                                              |
+| `timeout`             | `number`                                         | `0`     | Limit in ms for each request to a `getTicket` endpoint and, separately, each upload attempt. A `getTicket` function is not timed out. It covers the whole transfer, not idle time, so allow for your largest file on a slow connection. `0` disables. |
 | `maxSize`             | `number`                                         | —       | Reject oversized files before uploading. **UX only** — enforce the real limit on the server.          |
 | `allowedContentTypes` | `string[]`                                       | —       | Allowlist supporting `image/*`. Same caveat: convenience, not security.                               |
 
@@ -77,7 +77,7 @@ const results = await uplifty.uploadAll(files, {
 | `signal`         | `AbortSignal`                                         | Cancels everything in flight.                           |
 | `metadata`       | `Record<string,string>`                               | Applied to every file.                                  |
 
-Rejects on the first failure and stops dispatching new uploads. Files that already completed were reported through `onFileComplete` before the throw, so orphans are recoverable.
+Rejects with the first failure. Nothing new is dispatched after it, uploads already in flight finish, and every completed file was reported through `onFileComplete` before the rejection, so orphans are recoverable.
 
 ---
 
@@ -106,18 +106,18 @@ const storage = new S3({
 | `bucket`              | `string`   | —       | **Required.**                                                                                            |
 | `sessionToken`        | `string`   | —       | For STS / assumed-role credentials.                                                                      |
 | `endpoint`            | `string`   | —       | Custom S3-compatible endpoint. Omit for AWS. A path component is preserved, which Supabase needs.        |
-| `forcePathStyle`      | `boolean`  | `false` | Use `endpoint/bucket/key` instead of `bucket.endpoint/key`. Required by MinIO, R2 and Supabase.          |
-| `publicUrl`           | `string`   | —       | Base URL objects are publicly readable at, e.g. a CDN domain.                                            |
+| `forcePathStyle`      | `boolean`  | `false` | Use `endpoint/bucket/key` instead of `bucket.endpoint/key`. Required by MinIO, R2 and Supabase, whose presets set it. Automatic for AWS buckets with a dot in the name, which TLS cannot cover otherwise. |
+| `publicUrl`           | `string`   | —       | Base URL objects are publicly readable at, e.g. a CDN domain. Defaults to the provider's object URL, which only resolves if the bucket is public. `R2` has no such URL, so without this its tickets carry no `publicUrl`. |
 | `prefix`              | `string`   | `''`    | Default key prefix for generated keys, e.g. `uploads/`.                                                  |
 | `expiresIn`           | `number`   | `900`   | Default ticket lifetime in seconds.                                                                      |
 | `maxSize`             | `number`   | —       | Largest upload permitted, in bytes. **Enforced** — rejected before signing and bound into the signature. |
-| `allowedContentTypes` | `string[]` | —       | Allowlist supporting `image/*`. **Enforced** at signing time.                                            |
+| `allowedContentTypes` | `string[]` | —       | Allowlist supporting `image/*`, which includes SVG. Every comma-separated type in the value must be allowed. **Enforced** at signing time. |
 
-Throws `UpliftyError` with code `config` if a required option is missing.
+Throws `UpliftyError` with code `config` if a required option is missing or malformed.
 
 ### `createUploadTicket(options) → Promise<UploadTicket>`
 
-Mints a ticket the browser can redeem for exactly one upload.
+Mints a ticket the browser can redeem for one object key. It works until it expires, so it can be redeemed again, always to that key.
 
 ```ts
 const ticket = await storage.createUploadTicket({
@@ -137,11 +137,11 @@ const ticket = await storage.createUploadTicket({
 | `key`         | `string`                | Explicit key. When omitted, a collision-free one is generated. Must start with the resolved prefix. **Never derive from client input.** |
 | `prefix`      | `string`                | Overrides the instance prefix for this ticket only.                                               |
 | `expiresIn`   | `number`                | Overrides the instance lifetime for this ticket only. Must be an integer from 1 to 604800 (7 days); anything else throws `config`. |
-| `metadata`    | `Record<string,string>` | Written as `x-amz-meta-*`. **Every key must also appear in the bucket's CORS `AllowedHeaders`.**   |
+| `metadata`    | `Record<string,string>` | Written as `x-amz-meta-*`. Values must be ASCII; encode anything else. **Every key must also appear in the bucket's CORS `AllowedHeaders`.**   |
 
 Generated keys look like `users/42/a1b2c3d4-e5f6-…-holiday-photo.jpg` — a UUID for collision-freedom, plus the sanitized original name so buckets stay debuggable. A per-ticket `prefix` **replaces** the instance `prefix`; it does not nest inside it.
 
-Throws `UpliftyError` with code `validation` when a file breaks a configured constraint.
+Throws `UpliftyError` with code `validation` when a file breaks a configured constraint. Return a 400 for it: the client treats a 500 as transient and retries.
 
 ### `createDownloadUrl(key, expiresIn?) → Promise<string>`
 
@@ -153,7 +153,7 @@ const url = await storage.createDownloadUrl('uploads/photo.jpg', 300);
 
 ### `deleteObject(key) → Promise<void>`
 
-Deletes an object. Unlike the other methods this performs a network request, since deletion has no browser half. A missing object is not an error.
+Deletes an object. Unlike the other methods this performs a network request, since deletion has no browser half. A missing object is not an error; a missing bucket is.
 
 ## Provider presets
 
@@ -208,7 +208,7 @@ Supabase Storage through its native REST API. Prefer the `Supabase` preset unles
 | --------------------- | ---------- | ------- | ----- |
 | `projectRef`          | `string`   | —       | Subdomain of your Supabase URL. One of this or `url`. |
 | `url`                 | `string`   | —       | Full storage base URL, for self-hosted. |
-| `serviceRoleKey`      | `string`   | —       | **Required.** Bypasses RLS. Pass a user JWT instead to have RLS apply. |
+| `serviceRoleKey`      | `string`   | —       | **Required.** An `sb_secret_…` key or the legacy service-role JWT. Bypasses RLS. Pass a user JWT instead to have RLS apply. |
 | `bucket`              | `string`   | —       | **Required.** |
 | `prefix`              | `string`   | `''`    | Enforced on explicit keys, as with `S3`. |
 | `publicUrl`           | `string`   | —       | CDN base for `publicUrl`. |
@@ -263,7 +263,7 @@ const { upload, uploadAll, abort, reset, progress, progressEvent, isUploading, e
 | `error`         | `UpliftyError \| null`                              |                                                        |
 | `results`       | `UploadResult[]`                                    | Results of the most recent successful call.            |
 
-Starting a new upload aborts any previous one. In-flight uploads are aborted on unmount.
+Starting a new upload aborts any previous one. `upload` and `uploadAll` still reject as well as setting `error`, so catch them. In-flight uploads are aborted on unmount.
 
 ---
 
@@ -348,10 +348,10 @@ try {
 | ------------ | ----------------------------------------------------------------- | --------- |
 | `aborted`    | An `AbortSignal` fired, or the component unmounted.               | no        |
 | `validation` | A file broke `maxSize` or `allowedContentTypes`, or a bad key.    | no        |
-| `ticket`     | Your ticket endpoint was unreachable, errored, or returned junk.  | yes, unless it answered 2xx with a malformed body |
-| `upload`     | The storage provider rejected the bytes, or the network failed.   | sometimes |
-| `expired`    | The ticket expired before the upload started.                     | yes       |
-| `config`     | Uplifty was constructed with missing or invalid options.          | no        |
+| `ticket`     | Your ticket endpoint was unreachable, errored, or returned junk.  | when it never answered, timed out, or answered 408, 429 or 5xx |
+| `upload`     | The storage provider rejected the bytes, or the network failed.   | on the same statuses, or when there was none |
+| `expired`    | The ticket expired before the upload started.                     | yes, with a new ticket |
+| `config`     | Missing or invalid options, a `NaN` limit, or credentials the provider refused (Cloudflare Images, native Supabase). | no        |
 
 ## Properties
 
