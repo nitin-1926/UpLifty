@@ -27,7 +27,7 @@ flowchart LR
     C -->|"③ PUT bytes"| T[("Storage")]
 ```
 
-Your server is the **only** place that decides anything: whether this user may upload, how big a file is allowed, what type it may be, and what key it lands under. Once those decisions are baked into a signature, the ticket is safe to hand to a browser — it authorises exactly one upload matching exactly those parameters, and nothing else.
+Your server is the **only** place that decides anything: whether this user may upload, how big a file is allowed, what type it may be, and what key it lands under. Once those decisions are baked into a signature, the ticket is safe to hand to a browser — it authorises writing one object key with exactly those parameters until it expires, and nothing else. (The two [non-S3 adapters](providers.md#non-s3-providers) cannot bind size or type; everything else can.)
 
 ## Step 1 — A ticket endpoint
 
@@ -37,7 +37,7 @@ Pick your framework. All three do the same thing.
 
 ```ts
 // app/api/upload/route.ts
-import { S3 } from 'uplifty/server';
+import { S3, isUpliftyError } from 'uplifty/server';
 import { auth } from '@/lib/auth';
 
 const storage = new S3({
@@ -46,7 +46,7 @@ const storage = new S3({
 	region: process.env.AWS_REGION!,
 	bucket: process.env.S3_BUCKET!,
 	maxSize: 10 * 1024 * 1024,
-	allowedContentTypes: ['image/*'],
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp'], // `image/*` would admit SVG, which can carry script
 });
 
 export async function POST(request: Request) {
@@ -55,14 +55,19 @@ export async function POST(request: Request) {
 
 	const { fileName, contentType, size } = await request.json();
 
-	const ticket = await storage.createUploadTicket({
-		fileName,
-		contentType,
-		size,
-		prefix: `users/${session.user.id}/`,
-	});
-
-	return Response.json(ticket);
+	try {
+		const ticket = await storage.createUploadTicket({
+			fileName,
+			contentType,
+			size,
+			prefix: `users/${session.user.id}/`,
+		});
+		return Response.json(ticket);
+	} catch (error) {
+		// A file your limits refuse is the client's mistake; anything else is a real 500.
+		if (!isUpliftyError(error) || error.code !== 'validation') throw error;
+		return Response.json({ error: error.message }, { status: 400 });
+	}
 }
 ```
 
@@ -70,7 +75,7 @@ export async function POST(request: Request) {
 
 ```ts
 import express from 'express';
-import { S3 } from 'uplifty/server';
+import { S3, isUpliftyError } from 'uplifty/server';
 
 const app = express();
 app.use(express.json());
@@ -89,7 +94,11 @@ app.post('/api/upload', requireAuth, async (req, res) => {
 		});
 		res.json(ticket);
 	} catch (error) {
-		res.status(400).json({ error: (error as Error).message });
+		if (isUpliftyError(error) && error.code === 'validation') {
+			return res.status(400).json({ error: error.message });
+		}
+		// Not the message: it can describe your bucket layout.
+		res.status(500).json({ error: 'Could not create upload' });
 	}
 });
 ```
@@ -103,11 +112,16 @@ import { R2 } from 'uplifty/server';
 const app = new Hono<{ Bindings: Env }>();
 
 app.post('/api/upload', async c => {
+	const user = await getUser(c); // ← your auth. Without it, this is an open upload endpoint.
+	if (!user) return c.json({ error: 'Unauthorized' }, 401);
+
 	const storage = R2({
 		accountId: c.env.CF_ACCOUNT_ID,
 		accessKeyId: c.env.R2_ACCESS_KEY_ID,
 		secretAccessKey: c.env.R2_SECRET_ACCESS_KEY,
 		bucket: 'uploads',
+		maxSize: 10 * 1024 * 1024,
+		allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp'],
 	});
 
 	const body = await c.req.json();
@@ -118,6 +132,7 @@ app.post('/api/upload', async c => {
 			fileName: body.fileName,
 			contentType: body.contentType,
 			size: body.size,
+			prefix: `users/${user.id}/`,
 		}),
 	);
 });
@@ -133,21 +148,22 @@ import { Uplifty, isUpliftyError } from 'uplifty';
 const uplifty = new Uplifty({
 	getTicket: '/api/upload',
 	maxSize: 10 * 1024 * 1024, // UX convenience — the server is the real limit
-	allowedContentTypes: ['image/*'],
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp'],
 	retries: 2,
 	concurrency: 3,
 });
 
-const input = document.querySelector('input[type=file]');
+const input = document.querySelector<HTMLInputElement>('input[type=file]')!;
+const bar = document.querySelector('progress')!;
 
 input.addEventListener('change', async () => {
-	const file = input.files[0];
+	const file = input.files?.[0];
 	if (!file) return;
 
 	try {
 		const result = await uplifty.upload(file, {
 			onProgress: ({ percent }) => {
-				document.querySelector('progress').value = percent;
+				bar.value = percent;
 			},
 		});
 		console.log('stored at', result.key);
@@ -199,8 +215,11 @@ export function AvatarUpload({ onDone }: { onDone: (key: string) => void }) {
 				onChange={async e => {
 					const file = e.target.files?.[0];
 					if (!file) return;
-					const result = await upload(file);
-					onDone(result.key);
+					try {
+						onDone((await upload(file)).key);
+					} catch {
+						// `error` below already has it.
+					}
 				}}
 			/>
 
@@ -243,6 +262,12 @@ await fetch('/api/photos', {
 });
 ```
 
+That request comes from a browser, so `/api/photos` must check the key belongs to this user before saving it. Otherwise anyone can claim someone else's object:
+
+```ts
+if (!key.startsWith(`users/${session.user.id}/`)) return new Response('Forbidden', { status: 403 });
+```
+
 Store `result.key`, not `result.url`. The key is stable; URLs are derived from it and will change the day you put a CDN in front of the bucket.
 
 > **Worth knowing:** a client can mint a ticket and then never upload, or upload and never tell you. If an orphaned object matters to you, either upload to a `tmp/` prefix with a one-day lifecycle rule and promote on confirmation, or reconcile against S3 event notifications. See [recipes](recipes.md#confirming-uploads-server-side).
@@ -258,7 +283,7 @@ const results = await uplifty.uploadAll(files, {
 });
 ```
 
-Aggregate progress is weighted by byte count, so a 40 MB video does not advance the bar at the same rate as a 40 kB thumbnail. On the first failure the pool stops dispatching new uploads and the call rejects; files that already finished were reported through `onFileComplete` first, so you can clean up.
+Aggregate progress is weighted by byte count, so a 40 MB video does not advance the bar at the same rate as a 40 kB thumbnail. On the first failure the pool stops dispatching new uploads and the call rejects; uploads already in flight are allowed to finish first, and every completed file was reported through `onFileComplete`, so you can clean up.
 
 ## Where to go next
 

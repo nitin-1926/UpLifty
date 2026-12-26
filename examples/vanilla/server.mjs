@@ -18,7 +18,7 @@ const storage = new S3({
 	// These are the real limits. The browser has its own copy purely so users
 	// get an instant error, but anyone can bypass those.
 	maxSize: 10 * 1024 * 1024,
-	allowedContentTypes: ['image/*', 'application/pdf'],
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
 	prefix: 'uploads/',
 	expiresIn: 300,
 });

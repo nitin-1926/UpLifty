@@ -18,7 +18,7 @@ const storage = new S3({
 	bucket: process.env.S3_BUCKET!,
 
 	maxSize: 25 * 1024 * 1024,
-	allowedContentTypes: ['image/*', 'application/pdf'],
+	allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
 	expiresIn: 300,
 });
 

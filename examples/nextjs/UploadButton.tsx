@@ -16,7 +16,7 @@ export function UploadButton({ onUploaded }: { onUploaded?: (result: UploadResul
 		// Mirrors the server limits so users get an instant error instead of a
 		// round trip. The server is the boundary that actually enforces them.
 		maxSize: 25 * 1024 * 1024,
-		allowedContentTypes: ['image/*', 'application/pdf'],
+		allowedContentTypes: ['image/png', 'image/jpeg', 'image/webp', 'application/pdf'],
 	});
 
 	const handleChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
