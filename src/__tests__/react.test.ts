@@ -193,3 +193,81 @@ describe('useUpload', () => {
 		expect(result.current.progress).toBe(100);
 	});
 });
+
+describe('useUpload: overlapping calls, caller options and bad config', () => {
+	it('a second upload supersedes the first without inheriting its abort', async () => {
+		FakeXHR.delay = 30;
+		let n = 0;
+		const { result } = renderHook(() => useUpload({ getTicket: async () => ticket(`${++n}.png`), retries: 0 }));
+
+		let first!: Promise<unknown>;
+		let second!: Promise<unknown>;
+		act(() => {
+			first = result.current.upload(makeFile()).catch(e => e);
+		});
+		await act(async () => {
+			second = result.current.upload(makeFile());
+			expect(await first).toMatchObject({ code: 'aborted' });
+		});
+		// The first call's rejection has landed; the second is still running.
+		expect(result.current).toMatchObject({ isUploading: true, error: null });
+		await act(async () => {
+			await second;
+		});
+		expect(result.current).toMatchObject({ isUploading: false, error: null });
+		expect(result.current.results).toHaveLength(1);
+	});
+
+	it('honours the caller signal and onProgress, and leaves no listener behind', async () => {
+		const { result } = renderHook(() => useUpload(options));
+		const controller = new AbortController();
+		const add = vi.spyOn(controller.signal, 'addEventListener');
+		const remove = vi.spyOn(controller.signal, 'removeEventListener');
+		const onProgress = vi.fn();
+		await act(async () => {
+			await result.current.upload(makeFile(), { signal: controller.signal, onProgress });
+		});
+		expect(onProgress).toHaveBeenCalled();
+		expect(remove).toHaveBeenCalledTimes(add.mock.calls.length);
+
+		FakeXHR.delay = 1_000;
+		let pending!: Promise<unknown>;
+		act(() => {
+			pending = result.current.uploadAll([makeFile()], { signal: controller.signal }).catch(e => e);
+		});
+		await act(async () => {
+			controller.abort();
+			expect(await pending).toMatchObject({ code: 'aborted' });
+		});
+	});
+
+	it('surfaces a config error instead of sticking at isUploading', async () => {
+		const { result } = renderHook(() => useUpload({ getTicket: '' }));
+		await act(async () => {
+			await expect(result.current.upload(makeFile())).rejects.toMatchObject({ code: 'config' });
+		});
+		expect(result.current.isUploading).toBe(false);
+		expect(result.current.error?.code).toBe('config');
+	});
+
+	it('reset during an upload does not cancel it, and a new call clears the old error', async () => {
+		FakeXHR.fail = true;
+		const { result } = renderHook(() => useUpload(options));
+		await act(async () => {
+			await result.current.upload(makeFile()).catch(() => undefined);
+		});
+		expect(result.current.error).not.toBeNull();
+
+		FakeXHR.fail = false;
+		FakeXHR.delay = 30;
+		let pending!: Promise<unknown>;
+		act(() => {
+			pending = result.current.upload(makeFile());
+		});
+		expect(result.current.error).toBeNull();
+		act(() => result.current.reset());
+		await act(async () => {
+			await expect(pending).resolves.toBeDefined();
+		});
+	});
+});
