@@ -18,10 +18,10 @@
  *   UPLIFTY_IT_BUCKET
  *   UPLIFTY_IT_REGION     optional, defaults to us-east-1
  *
- * `npm run minio:up` starts a local MinIO that satisfies all of these.
+ * `npm run s3:up` starts a local server and prints values for all of these.
  */
 
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MinIO } from '../../src/server';
 import type { S3 } from '../../src/server';
 import { presign } from '../../src/server/sigv4';
@@ -119,6 +119,9 @@ describe.skipIf(!configured)('S3 round trip against a live server', () => {
 			prefix: 'it',
 		});
 	});
+
+	// The target may be a real bucket, so leave nothing in it.
+	afterAll(() => Promise.all(keys.map(key => storage.deleteObject(key))));
 
 	it('uploads bytes that read back byte-for-byte identical', async () => {
 		const bytes = makeBytes(4096);
