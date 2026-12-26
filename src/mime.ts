@@ -44,6 +44,9 @@ const EXTENSION_TYPES: Record<string, string> = Object.assign(Object.create(null
 	zip: 'application/zip',
 });
 
+/** `type/subtype`, each an RFC 7230 token. */
+const MEDIA_TYPE = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
+
 export const DEFAULT_CONTENT_TYPE = 'application/octet-stream';
 
 /** Best-effort content type from a file name. Never throws, never returns empty. */
@@ -70,11 +73,23 @@ export const resolveContentType = (file: { name: string; type?: string }): strin
  */
 export const isContentTypeAllowed = (contentType: string, allowed?: string[]): boolean => {
 	if (!allowed || allowed.length === 0) return true;
-	const normalized = contentType.toLowerCase().split(';')[0].trim();
-	return allowed.some(pattern => {
-		const p = pattern.toLowerCase().trim();
-		if (p === '*' || p === '*/*') return true;
-		if (p.endsWith('/*')) return normalized.startsWith(p.slice(0, -1));
-		return normalized === p;
-	});
+	const patterns = allowed.map(pattern => pattern.toLowerCase().trim());
+	if (patterns.some(p => p === '*' || p === '*/*')) return true;
+
+	// Browsers split Content-Type on commas and obey the LAST valid type, so
+	// `image/png;,text/html` is stored under an image allowlist and then runs as
+	// HTML. Every comma-separated part that could be a type has to pass, not just
+	// the first. A comma alone is legitimate: MediaRecorder reports
+	// `video/webm;codecs=vp8,opus`. Deliberately not quote-aware - refusing an
+	// exotic quoted parameter is cheaper than parsing it differently to a browser.
+	return contentType
+		.toLowerCase()
+		.split(',')
+		.filter((part, index) => index === 0 || part.includes('/'))
+		.every(part => {
+			const type = part.split(';')[0].trim();
+			// `image/` alone would satisfy `image/*` and leave the browser to sniff.
+			if (!MEDIA_TYPE.test(type)) return false;
+			return patterns.some(p => (p.endsWith('/*') ? type.startsWith(p.slice(0, -1)) : type === p));
+		});
 };

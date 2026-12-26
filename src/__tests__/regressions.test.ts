@@ -1,5 +1,6 @@
 /**
- * Regression tests for defects found in the pre-2.0.0 audit.
+ * Regression tests for defects found in the pre-2.0.0 audit and the 2.1.1
+ * whole-codebase review.
  *
  * Each case here was a real bug, reproduced before it was fixed. They live in
  * one file so the reasoning stays together: these are not feature tests, they
@@ -191,5 +192,29 @@ describe('content-type allowlist is shared by both halves', () => {
 		expect(isContentTypeAllowed('TEXT/PLAIN; charset=utf-8', ['text/plain'])).toBe(true);
 		expect(isContentTypeAllowed('image/png-evil', ['image/png'])).toBe(false);
 		expect(isContentTypeAllowed('anything/at-all', [])).toBe(true);
+	});
+});
+
+describe('content-type allowlist cannot be smuggled past (2.1.1)', () => {
+	// Only the text before the first `;` was checked, but the whole string was
+	// signed and stored. Browsers obey the last comma-separated type, so Chrome
+	// ran each of these as HTML from a bucket that "only allowed images".
+	it.each([
+		['image/png;,text/html', ['image/png']],
+		['image/png;x=x,text/html', ['image/png']],
+		['image/png,text/html', ['image/*']],
+		['application/pdf;, TEXT/HTML ;x', ['application/pdf']],
+		['image/png;x="a,text/html"', ['image/png']],
+		// Not a media type at all, which leaves the browser to sniff for HTML.
+		['image/', ['image/*']],
+	])('refuses %s against %j', async (contentType, allowedContentTypes) => {
+		expect(isContentTypeAllowed(contentType, allowedContentTypes)).toBe(false);
+		const limited = new S3({ ...credentials, region: 'us-east-1', bucket: 'my-bucket', allowedContentTypes });
+		await expect(limited.createUploadTicket({ ...png, contentType })).rejects.toMatchObject({ code: 'validation' });
+	});
+
+	it('still accepts the comma MediaRecorder puts in a codecs list', () => {
+		expect(isContentTypeAllowed('video/webm;codecs=vp8,opus', ['video/webm'])).toBe(true);
+		expect(isContentTypeAllowed('video/webm;codecs=vp8,opus', ['video/*'])).toBe(true);
 	});
 });
