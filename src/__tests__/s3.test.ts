@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { MinIO, R2, S3, Spaces, Supabase } from '../server';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Backblaze, MinIO, R2, S3, Spaces, Supabase, Tigris, Wasabi } from '../server';
+import { presign } from '../server/sigv4';
 
 const credentials = {
 	accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
@@ -210,5 +211,164 @@ describe('createDownloadUrl', () => {
 
 	it('applies the same key safety checks', async () => {
 		await expect(s3.createDownloadUrl('../secret')).rejects.toThrow(/relative path/);
+	});
+});
+
+describe('what is actually signed', () => {
+	afterEach(() => vi.useRealTimers());
+
+	// X-Amz-SignedHeaders only lists names. Signing the wrong length or method
+	// still produced a plausible URL and passed every shape assertion above.
+	it('signs the declared size and type, and the session token', async () => {
+		vi.useFakeTimers({ now: new Date('2024-01-02T03:04:05Z') });
+		const sts = { ...credentials, sessionToken: 'sts-token' };
+		const ticket = await new S3({ ...sts, region: 'us-east-1', bucket: 'my-bucket' }).createUploadTicket({
+			...png,
+			key: 'k.png',
+		});
+		expect(ticket.url).toBe(
+			await presign({
+				...sts,
+				method: 'PUT',
+				host: 'my-bucket.s3.us-east-1.amazonaws.com',
+				path: '/k.png',
+				region: 'us-east-1',
+				expiresIn: 900,
+				headers: { 'content-type': 'image/png', 'content-length': '1024' },
+			}),
+		);
+	});
+
+	it('signs a download as a GET, with the session token', async () => {
+		vi.useFakeTimers({ now: new Date('2024-01-02T03:04:05Z') });
+		const sts = { ...credentials, sessionToken: 'sts-token' };
+		expect(
+			await new S3({ ...sts, region: 'us-east-1', bucket: 'my-bucket' }).createDownloadUrl('k.png', 60),
+		).toBe(
+			await presign({
+				...sts,
+				method: 'GET',
+				host: 'my-bucket.s3.us-east-1.amazonaws.com',
+				path: '/k.png',
+				region: 'us-east-1',
+				expiresIn: 60,
+			}),
+		);
+	});
+});
+
+describe('presets', () => {
+	const ticketFor = (storage: S3) => storage.createUploadTicket({ ...png, key: 'k.png' });
+
+	it.each([
+		['R2', () => R2({ ...credentials, accountId: 'acct', bucket: 'media' }), 'acct.r2.cloudflarestorage.com', '/media/k.png', 'auto', undefined],
+		['Spaces', () => Spaces({ ...credentials, region: 'nyc3', bucket: 'media' }), 'media.nyc3.digitaloceanspaces.com', '/k.png', 'nyc3', 'https://media.nyc3.digitaloceanspaces.com/k.png'],
+		['Backblaze', () => Backblaze({ ...credentials, region: 'us-west-004', bucket: 'media' }), 'media.s3.us-west-004.backblazeb2.com', '/k.png', 'us-west-004', 'https://media.s3.us-west-004.backblazeb2.com/k.png'],
+		['Wasabi', () => Wasabi({ ...credentials, region: 'eu-central-1', bucket: 'media' }), 'media.s3.eu-central-1.wasabisys.com', '/k.png', 'eu-central-1', 'https://media.s3.eu-central-1.wasabisys.com/k.png'],
+		['Tigris', () => Tigris({ ...credentials, bucket: 'media' }), 'media.fly.storage.tigris.dev', '/k.png', 'auto', 'https://media.fly.storage.tigris.dev/k.png'],
+	])('%s: host, path, region and publicUrl', async (_name, make, host, path, region, publicUrl) => {
+		const ticket = await ticketFor(make());
+		const url = new URL(ticket.url);
+		expect(url.host).toBe(host);
+		expect(url.pathname).toBe(path);
+		expect(url.searchParams.get('X-Amz-Credential')?.split('/')[2]).toBe(region);
+		// R2 is undefined on purpose: its API host never serves the public.
+		expect(ticket.publicUrl).toBe(publicUrl);
+	});
+
+	it('uses a configured publicUrl for R2', async () => {
+		const r2 = R2({ ...credentials, accountId: 'acct', bucket: 'media', publicUrl: 'https://cdn.example.com' });
+		expect((await ticketFor(r2)).publicUrl).toBe('https://cdn.example.com/k.png');
+	});
+
+	it('accepts bucket names Supabase allows and AWS does not', async () => {
+		const storage = Supabase({ ...credentials, projectRef: 'abc', region: 'us-east-1', bucket: 'User avatars_1' });
+		const ticket = await ticketFor(storage);
+		expect(new URL(ticket.url).pathname).toBe('/storage/v1/s3/User%20avatars_1/k.png');
+		expect(ticket.publicUrl).toBe('https://abc.supabase.co/storage/v1/object/public/User%20avatars_1/k.png');
+	});
+
+	it('still refuses a path-style bucket that is not one path segment', () => {
+		for (const bucket of ['a/b', '.', '..']) {
+			expect(() => MinIO({ ...credentials, endpoint: 'https://minio.example.com', bucket })).toThrow(
+				/single path segment/,
+			);
+		}
+	});
+});
+
+describe('AWS addressing edge cases', () => {
+	const hostAndPath = async (options: { region: string; bucket: string; forcePathStyle?: boolean }) => {
+		const url = new URL((await new S3({ ...credentials, ...options }).createUploadTicket({ ...png, key: 'k.png' })).url);
+		return `${url.host}${url.pathname}`;
+	};
+
+	it('addresses a dotted bucket by path, since the wildcard certificate cannot cover it', async () => {
+		expect(await hostAndPath({ region: 'us-east-1', bucket: 'assets.example.com' })).toBe(
+			's3.us-east-1.amazonaws.com/assets.example.com/k.png',
+		);
+	});
+
+	it('honours forcePathStyle without an endpoint', async () => {
+		expect(await hostAndPath({ region: 'us-east-1', bucket: 'media', forcePathStyle: true })).toBe(
+			's3.us-east-1.amazonaws.com/media/k.png',
+		);
+	});
+
+	it('uses the China domain for China regions', async () => {
+		expect(await hostAndPath({ region: 'cn-north-1', bucket: 'media' })).toBe(
+			'media.s3.cn-north-1.amazonaws.com.cn/k.png',
+		);
+	});
+});
+
+describe('deleteObject', () => {
+	afterEach(() => vi.unstubAllGlobals());
+	const stub = (respond: () => Response | Promise<Response>) => {
+		const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => respond());
+		vi.stubGlobal('fetch', fetchMock);
+		return fetchMock;
+	};
+
+	it('sends a DELETE with a deadline, and does not follow redirects', async () => {
+		const fetchMock = stub(() => new Response(null, { status: 204 }));
+		await s3.deleteObject('k.png');
+		const [url, init] = fetchMock.mock.calls[0];
+		expect(new URL(url).pathname).toBe('/k.png');
+		expect(init).toMatchObject({ method: 'DELETE', redirect: 'manual' });
+		expect(init.signal).toBeInstanceOf(AbortSignal);
+	});
+
+	it.each([
+		[403, '<Code>AccessDenied</Code>'],
+		[500, 'oops'],
+		[307, ''],
+		// The objects are still in whichever bucket was actually meant.
+		[404, '<Code>NoSuchBucket</Code>'],
+	])('throws on %i %s', async (status, body) => {
+		stub(() => new Response(body, { status }));
+		await expect(s3.deleteObject('k.png')).rejects.toMatchObject({ code: 'upload', status });
+	});
+
+	it('treats an absent object as deleted, even one named after the bucket error', async () => {
+		stub(() => new Response('<Code>NoSuchKey</Code><Key>NoSuchBucket.txt</Key>', { status: 404 }));
+		await expect(s3.deleteObject('NoSuchBucket.txt')).resolves.toBeUndefined();
+	});
+
+	it('does not call a 404 it could not read a success', async () => {
+		const broken = new ReadableStream({ start: c => c.error(new Error('stalled')) });
+		stub(() => new Response(broken, { status: 404 }));
+		await expect(s3.deleteObject('k.png')).rejects.toMatchObject({ code: 'upload', status: 404 });
+	});
+
+	it('wraps a transport failure', async () => {
+		stub(() => Promise.reject(new TypeError('fetch failed')));
+		await expect(s3.deleteObject('k.png')).rejects.toMatchObject({ name: 'UpliftyError', code: 'upload' });
+	});
+
+	it('refuses an unsafe key before touching the network', async () => {
+		const fetchMock = stub(() => new Response(null, { status: 204 }));
+		await expect(s3.deleteObject('../x')).rejects.toThrow(/relative path/);
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 });
