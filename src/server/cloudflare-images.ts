@@ -22,6 +22,7 @@
 
 import { UpliftyError } from '../errors';
 import type { UploadTicket } from '../types';
+import { providerFetch } from './http';
 import { validateUpload } from './validate';
 
 const API_BASE = 'https://api.cloudflare.com/client/v4';
@@ -101,10 +102,37 @@ const byteLength = (value: string): number => new TextEncoder().encode(value).le
 
 /** Cloudflare's errors array, flattened into something worth reading. */
 const describeErrors = (errors: DirectUploadResponse['errors']): string =>
-	(errors ?? [])
+	(Array.isArray(errors) ? errors : [])
 		.map(e => (e.code ? `${e.code}: ${e.message ?? ''}` : (e.message ?? '')))
 		.filter(Boolean)
 		.join('; ') || 'no error detail returned';
+
+/** A failed API call as an UpliftyError, blaming the token when it is the token. */
+const apiError = (
+	action: string,
+	status: number,
+	raw: string,
+	errors?: DirectUploadResponse['errors'],
+): UpliftyError =>
+	status === 401 || status === 403
+		? new UpliftyError(
+				'config',
+				`Cloudflare rejected the API token (${status}) and would not ${action}. It needs the Cloudflare Images Write permission on this account. ${describeErrors(errors)}`,
+				{ status, response: raw.slice(0, 500) },
+			)
+		: new UpliftyError('upload', `Cloudflare Images refused to ${action}: ${status} ${describeErrors(errors)}`, {
+				status,
+				response: raw.slice(0, 500),
+			});
+
+/** The JSON body, or `{}` when a proxy or an outage answered with something else. */
+const parseBody = (raw: string): DirectUploadResponse => {
+	try {
+		return (JSON.parse(raw) as DirectUploadResponse | null) ?? {};
+	} catch {
+		return {};
+	}
+};
 
 /**
  * Mints one-shot upload URLs for Cloudflare Images.
@@ -179,15 +207,18 @@ export class CloudflareImages {
 			form.append('metadata', encoded);
 		}
 		if (id !== undefined) {
-			if (!id || /[\s?#]/.test(id)) {
-				throw new UpliftyError('validation', `custom image id "${id}" must be non-empty and URL-safe`);
+			if (!id || /[\s?#]|^\/|\/$/.test(id)) {
+				throw new UpliftyError(
+					'validation',
+					`custom image id "${id}" must be non-empty and URL-safe, and must not start or end with "/"`,
+				);
 			}
 			form.append('id', id);
 		}
 
 		let response: Response;
 		try {
-			response = await fetch(`${API_BASE}/accounts/${accountId}/images/v2/direct_upload`, {
+			response = await providerFetch(`${API_BASE}/accounts/${accountId}/images/v2/direct_upload`, {
 				method: 'POST',
 				headers: { Authorization: `Bearer ${apiToken}` },
 				body: form,
@@ -199,27 +230,9 @@ export class CloudflareImages {
 		}
 
 		const raw = await response.text().catch(() => '');
-		let payload: DirectUploadResponse = {};
-		try {
-			payload = raw ? (JSON.parse(raw) as DirectUploadResponse) : {};
-		} catch {
-			// Fall through: a non-JSON body means a proxy or an outage, and the
-			// status plus the raw text is more useful than a parse error.
-		}
-
-		if (response.status === 401 || response.status === 403) {
-			throw new UpliftyError(
-				'config',
-				`Cloudflare rejected the API token (${response.status}). It needs the Cloudflare Images Write permission on account ${accountId}. ${describeErrors(payload.errors)}`,
-				{ status: response.status, response: raw.slice(0, 500) },
-			);
-		}
+		const payload = parseBody(raw);
 		if (!response.ok || payload.success === false) {
-			throw new UpliftyError(
-				'upload',
-				`Cloudflare Images refused to mint an upload URL: ${describeErrors(payload.errors)}`,
-				{ status: response.status, response: raw.slice(0, 500) },
-			);
+			throw apiError('mint an upload URL', response.status, raw, payload.errors);
 		}
 
 		const uploadUrl = payload.result?.uploadURL;
@@ -240,7 +253,8 @@ export class CloudflareImages {
 			fileField: 'file',
 			key: imageId,
 			publicUrl: accountHash
-				? `https://imagedelivery.net/${accountHash}/${imageId}/${variant ?? DEFAULT_VARIANT}`
+				? // Cloudflare requires a literal `%` in a custom id to be encoded here.
+					`https://imagedelivery.net/${accountHash}/${imageId.replace(/%/g, '%25')}/${variant ?? DEFAULT_VARIANT}`
 				: undefined,
 			expiresAt,
 			singleUse: true,
@@ -250,7 +264,8 @@ export class CloudflareImages {
 	/**
 	 * Deletes an image, draft records included.
 	 *
-	 * @throws {UpliftyError} `upload` when Cloudflare is unreachable or refuses.
+	 * @throws {UpliftyError} `config` on a rejected token, `upload` when
+	 * Cloudflare is unreachable or refuses.
 	 */
 	async deleteObject(imageId: string): Promise<void> {
 		if (!imageId) {
@@ -261,7 +276,10 @@ export class CloudflareImages {
 
 		let response: Response;
 		try {
-			response = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${apiToken}` } });
+			response = await providerFetch(url, {
+				method: 'DELETE',
+				headers: { Authorization: `Bearer ${apiToken}` },
+			});
 		} catch (error) {
 			throw new UpliftyError('upload', `Could not reach Cloudflare Images to delete "${imageId}"`, {
 				cause: error,
@@ -269,11 +287,8 @@ export class CloudflareImages {
 		}
 		// Deleting something already gone is the state the caller wanted.
 		if (!response.ok && response.status !== 404) {
-			throw new UpliftyError(
-				'upload',
-				`Failed to delete image "${imageId}": ${response.status} ${response.statusText}`,
-				{ status: response.status, response: (await response.text().catch(() => '')).slice(0, 500) },
-			);
+			const raw = await response.text().catch(() => '');
+			throw apiError(`delete image "${imageId}"`, response.status, raw, parseBody(raw).errors);
 		}
 	}
 }

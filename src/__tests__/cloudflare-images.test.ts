@@ -164,3 +164,60 @@ describe('CloudflareImages.deleteObject', () => {
 		await expect(new CloudflareImages(base).deleteObject('gone')).resolves.toBeUndefined();
 	});
 });
+
+describe('CloudflareImages: fields, errors and expiry', () => {
+	const respond = (status: number, body: string) =>
+		fetchMock.mockResolvedValueOnce(new Response(body, { status }));
+
+	it('sends every optional field, and an expiresAt that matches the expiry sent', async () => {
+		const ticket = await new CloudflareImages({ ...base, requireSignedURLs: true }).createUploadTicket({
+			...file,
+			metadata: { user: 'u1' },
+			id: 'folder/custom',
+		});
+		const form = lastRequest().init.body as FormData;
+		expect(form.get('requireSignedURLs')).toBe('true');
+		expect(form.get('metadata')).toBe('{"user":"u1"}');
+		expect(form.get('id')).toBe('folder/custom');
+		expect(ticket.expiresAt).toBe(new Date(form.get('expiry') as string).getTime());
+		expect(lastRequest().init.signal).toBeInstanceOf(AbortSignal);
+	});
+
+	it('refuses ids Cloudflare would', async () => {
+		for (const id of ['', 'a b', 'a?b', '/a', 'a/']) {
+			await expect(new CloudflareImages(base).createUploadTicket({ ...file, id })).rejects.toMatchObject({
+				code: 'validation',
+			});
+		}
+	});
+
+	it('encodes a percent sign in the delivery URL, as Cloudflare requires', async () => {
+		fetchMock.mockResolvedValueOnce(directUploadOk('50%off') as unknown as Response);
+		const ticket = await new CloudflareImages({ ...base, accountHash: 'H' }).createUploadTicket(file);
+		expect(ticket.key).toBe('50%off');
+		expect(ticket.publicUrl).toBe('https://imagedelivery.net/H/50%25off/public');
+	});
+
+	it.each([
+		[200, 'null'],
+		[200, '{"success":true,"result":{}}'],
+		[502, '{"errors":"bad gateway"}'],
+		[502, '<html>'],
+	])('wraps an unexpected %i %s body as an UpliftyError', async (status, body) => {
+		respond(status, body);
+		await expect(new CloudflareImages(base).createUploadTicket(file)).rejects.toMatchObject({
+			name: 'UpliftyError',
+			code: 'upload',
+			status,
+		});
+	});
+
+	it('deletes with the token, and blames the token on a 403', async () => {
+		respond(403, '{"errors":[{"code":10000,"message":"Authentication error"}]}');
+		await expect(new CloudflareImages(base).deleteObject('x')).rejects.toMatchObject({ code: 'config', status: 403 });
+		expect((lastRequest().init.headers as Record<string, string>).Authorization).toBe('Bearer cf-token');
+
+		respond(500, '');
+		await expect(new CloudflareImages(base).deleteObject('x')).rejects.toMatchObject({ code: 'upload', status: 500 });
+	});
+});
