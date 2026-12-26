@@ -1,6 +1,6 @@
 # Providers
 
-Eight S3-compatible backends, one signer. Every preset returns a plain `S3` instance — there is no per-vendor behaviour, only per-vendor configuration, so anything documented for `S3` works for all of them.
+Eight S3-compatible backends on one signer, plus [two that are not](#non-s3-providers). Every preset returns a plain `S3` instance — there is no per-vendor behaviour, only per-vendor configuration, so anything documented for `S3` works for all of them.
 
 ```mermaid
 flowchart TB
@@ -92,7 +92,7 @@ const storage = R2({
 
 - Region is always `auto` — the preset sets it; do not override it.
 - R2 requires path-style addressing. The preset handles this.
-- Buckets are private by default. For public reads, attach a custom domain in bucket settings and pass it as `publicUrl`. The `*.r2.dev` development URL is rate-limited and not for production.
+- Buckets are private by default. For public reads, attach a custom domain in bucket settings and pass it as `publicUrl`; without one, tickets carry no `publicUrl`, because the API endpoint never serves the public. The `*.r2.dev` development URL is rate-limited and not for production.
 
 ---
 
@@ -295,7 +295,7 @@ Things that will bite:
 - **Ticket lifetime is 2 minutes to 6 hours**, Cloudflare's own bounds, defaulting to 30 minutes. Outside that range `createUploadTicket()` throws rather than silently clamping, because a clamped `expiresAt` would be a lie the client then trusts.
 - **Limits are Cloudflare's**: 10 MB per image, 100 megapixels, 1024 bytes of metadata, images only.
 - A custom `id` cannot be made private with signed URL tokens.
-- The mint request is sent as `multipart/form-data`, matching Cloudflare's primary documented example. Their docs show `expiry` passed via `--data` (JSON) in the same breath as `--form` for the other fields, which cannot both be one request; **the multipart encoding is unverified against the live API.**
+- The mint request is sent as `multipart/form-data`, matching Cloudflare's primary documented example. Their API reference specifies that encoding; their guide shows `expiry` via `--data` in the same breath as `--form`, which cannot both be one request. **Unverified against the live API.**
 
 ### Supabase, native API
 
@@ -306,7 +306,7 @@ import { SupabaseStorage } from 'uplifty/server';
 
 const storage = new SupabaseStorage({
 	projectRef: 'abcdefghijklmnop',
-	serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY!,
+	serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY!, // or an sb_secret_… key
 	bucket: 'media',
 	prefix: 'uploads',
 });
@@ -332,8 +332,8 @@ Things that will bite:
 - `createDownloadUrl` *does* honour a per-request `expiresIn`. Only uploads do not.
 - Supabase's published response schema for the signing route still shows the older `/object/sign/upload/...` path; the server returns `/object/upload/sign/...`. This adapter builds the URL from the token, so neither affects you.
 - The signing request sends no `content-type`, because the route has no body and Fastify answers `415` for a media type it has no parser for. The bucket's allowed-MIME-types check therefore happens when the bytes arrive; use this adapter's own `allowedContentTypes` if you want it at mint time.
-- A bearer service-role token is sufficient on self-hosted storage-api; whether the **hosted** gateway additionally wants an `apikey` header is unverified. If signing fails with a key you know is correct, that is the first thing to try.
-- **Supabase answers `400` for failures that are not bad requests**, putting the real status in the body as a string: `400 {"statusCode":"403",…}` for an auth failure, `400 {"statusCode":"404","code":"NoSuchKey"}` for a missing object. This adapter reads the body, so `err.status` is the status Supabase *meant* — 403 or 404, not 400 — and a bad key raises `code: 'config'` rather than looking like a server fault.
+- **The two kinds of Supabase key travel differently.** Legacy `service_role` and user JWTs go in `Authorization: Bearer`. New `sb_secret_…` keys go in `apikey` only, because Supabase [documents](https://supabase.com/docs/guides/getting-started/api-keys) that they are not JWTs and must not be sent as a bearer token. Legacy keys are verified against self-hosted storage-api; neither kind has been run against a hosted project.
+- **Supabase answers `400` for failures that are not bad requests**, putting the real status in the body as a string: `400 {"statusCode":"403",…}` for an auth failure, `400 {"statusCode":"404","code":"NoSuchKey"}` for a missing object. This adapter reads the body, so `err.status` is the status Supabase *meant* — 403 or 404, not 400 — and a bad key raises `code: 'config'` rather than looking like a server fault. A row-level-security refusal is also a 403, so when you pass a user's JWT, `config` with status 403 can mean *this user may not*, not that your setup is wrong.
 
 ## Anything else S3-compatible
 
