@@ -4,6 +4,45 @@ All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - Unreleased
+
+A whole-codebase review. Upgrade if you use `allowedContentTypes` on a bucket that serves files to browsers.
+
+### Security
+
+- **`allowedContentTypes` could be bypassed to store HTML.** Only the text before the first `;` was checked, but the whole string was signed and stored. Browsers obey the *last* comma-separated type, so `image/png;x=x,text/html` passed an images-only allowlist and Chrome ran the file as a page: stored XSS on whatever origin serves the bucket. Every listed type must now be well-formed and allowed. `video/webm;codecs=vp8,opus`, which `MediaRecorder` produces, still passes. Affects 2.0.0 to 2.1.0, all providers.
+- **`region`, `accountId` and `projectRef` can no longer change the host.** They were placed in the URL unchecked, so an app that lets tenants supply them could be pointed at another server. A fixed value from your own configuration was never at risk.
+- **`maxSize: NaN` removed the limit.** `Number(process.env.MAX_SIZE)` with the variable unset is `NaN`, and nothing is greater than `NaN`. It now throws `config`, on the server and in the browser client.
+- **The migration guide's ticket endpoint spread the request body**, which lets a client choose its own `key`, `expiresIn` and `metadata`. If you copied it, name the fields explicitly.
+
+### Fixed
+
+**Browser client**
+
+- An `onProgress` callback that threw on the final tick left the upload promise pending forever, after the file was stored.
+- A `getTicket` function that returned nothing sent the file to the page's own origin and could report success. The ticket is now checked before anything is sent.
+- `signal` now cancels the ticket stage, including a custom `getTicket`, and `timeout` covers the request to a `getTicket` endpoint. A custom `getTicket` function is not timed out.
+- A `200` response that is not JSON, such as a login page, is a `ticket` error carrying its status, instead of a raw `SyntaxError`.
+- A device whose clock runs ahead could never upload, because every new ticket looked expired. A second, different ticket is now sent anyway, so this needs `retries` of at least 1 (the default is 2).
+- `uploadAll` rejects with the failure that stopped the batch. When two files failed it could report the later one.
+- Multipart progress counts file bytes, so it no longer jumps past the total or backwards.
+- `useUpload` no longer sticks at `isUploading` when its options are invalid, and removes its listener from your `signal`.
+
+**Server**
+
+- `R2` tickets no longer carry a `publicUrl` that can never work. Set `publicUrl` to get one.
+- AWS buckets with a dot in the name are addressed by path, since TLS fails otherwise. `forcePathStyle` is honoured without an `endpoint`, where it was ignored. Both change the upload host, so update a CSP `connect-src` that names the bucket's own host. China regions use `amazonaws.com.cn`.
+- The `Supabase` preset and `MinIO` accept bucket names with underscores, capitals and spaces.
+- `deleteObject()` reported success when the *bucket* did not exist. It now throws. It also no longer follows redirects, so give `endpoint` its final URL.
+- Rejected credentials are `config` errors on every Cloudflare Images and `SupabaseStorage` method, not only when minting.
+- Requests the server makes itself time out after 15 seconds rather than hanging.
+- Non-ASCII `metadata` and content types are refused with a clear message, instead of failing later as `SignatureDoesNotMatch`.
+- Types resolve for CommonJS projects using `moduleResolution: node16`, which failed with TS1479.
+
+### Added
+
+- `SupabaseStorage` accepts the new `sb_secret_…` keys, sent the way Supabase documents. Not yet run against a hosted project.
+
 ## [2.1.0] - 2026-12-26
 
 ### Added
@@ -30,7 +69,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Notes
 
-Both new adapters are weaker than the S3 path in one specific way, and the docs say so rather than implying parity: neither provider's API can bind `content-type` or `content-length` to the URL it issues, so `maxSize` and `allowedContentTypes` are enforced only at mint time and the provider's own bucket limits become the real ceiling. Both also reach the network when minting, so `createUploadTicket()` can fail for transport reasons. See [Non-S3 providers](docs/providers.md#non-s3-providers).
+Both new adapters are weaker than the S3 path in one specific way, and the docs say so rather than implying parity: neither provider's API can bind `content-type` or `content-length` to the URL it issues, so `maxSize` and `allowedContentTypes` are enforced only at mint time and the provider's own bucket limits become the real ceiling. Both also reach the network when minting, so `createUploadTicket()` can fail for transport reasons. See [Non-S3 providers](https://github.com/nitin-1926/UpLifty/blob/main/docs/providers.md#non-s3-providers).
 
 **`SupabaseStorage` is verified end-to-end against a real `supabase/storage-api` 1.106.1** — mint, redeem, byte-for-byte read-back, signed transform URL, delete. Doing so found three defects that its stubbed tests could not: sending `content-type` on the signing request drew a `415` from Fastify before the route ran and would have failed every upload; a bad key reported `code: 'upload'` because Supabase wraps auth failures in a wire-level `400`; and `deleteObject()` threw for an already-deleted object for the same reason. All three are fixed, and the real response envelopes are now regression tests.
 
