@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Backblaze, MinIO, R2, S3, Spaces, Supabase, Tigris, Wasabi } from '../server';
+import { Backblaze, MinIO, R2, S3, type S3ObjectHeaders, Spaces, Supabase, Tigris, Wasabi } from '../server';
 import { presign } from '../server/sigv4';
 
 const credentials = {
@@ -92,6 +92,129 @@ describe('createUploadTicket', () => {
 	it('percent-encodes spaces in generated keys', async () => {
 		const ticket = await s3.createUploadTicket({ ...png, key: 'a b.png' });
 		expect(ticket.url).toContain('/a%20b.png?');
+	});
+});
+
+describe('S3 object headers', () => {
+	afterEach(() => vi.useRealTimers());
+
+	it('returns the same headers it signs, alongside metadata but not host or content-length', async () => {
+		const ticket = await s3.createUploadTicket({
+			...png,
+			metadata: { userId: '42' },
+			headers: {
+				cacheControl: ' private, max-age=60 ',
+				contentDisposition: 'attachment; filename="cat.png"',
+				contentEncoding: 'gzip',
+				storageClass: 'STANDARD_IA',
+				serverSideEncryption: 'aws:kms',
+				kmsKeyId: 'alias/uploads',
+			},
+		});
+		const expected = {
+			'content-type': 'image/png',
+			'x-amz-meta-userid': '42',
+			'cache-control': 'private, max-age=60',
+			'content-disposition': 'attachment; filename="cat.png"',
+			'content-encoding': 'gzip',
+			'x-amz-storage-class': 'STANDARD_IA',
+			'x-amz-server-side-encryption': 'aws:kms',
+			'x-amz-server-side-encryption-aws-kms-key-id': 'alias/uploads',
+		};
+		expect(ticket.headers).toEqual(expected);
+		expect(new URL(ticket.url).searchParams.get('X-Amz-SignedHeaders')).toBe(
+			[...Object.keys(expected), 'content-length', 'host'].sort().join(';'),
+		);
+	});
+
+	it.each([
+		['cacheControl', 'private', 'no-store'],
+		['contentDisposition', 'inline', 'attachment'],
+		['contentEncoding', 'gzip', 'br'],
+		['storageClass', 'STANDARD', 'GLACIER_IR'],
+		['serverSideEncryption', 'AES256', 'aws:kms'],
+		['kmsKeyId', 'alias/one', 'alias/two'],
+	])('binds the presence and value of %s', async (name, a, b) => {
+		vi.useFakeTimers({ now: new Date('2024-01-02T03:04:05Z') });
+		const signature = async (value?: string) => {
+			const headers: S3ObjectHeaders = name === 'kmsKeyId' ? { serverSideEncryption: 'aws:kms' } : {};
+			const ticket = await s3.createUploadTicket({
+				...png,
+				key: 'fixed.png',
+				headers: value === undefined ? headers : { ...headers, [name]: value },
+			});
+			return new URL(ticket.url).searchParams.get('X-Amz-Signature');
+		};
+		const signed = await signature(a);
+		expect(signed).not.toBe(await signature(b));
+		expect(signed).not.toBe(await signature());
+	});
+
+	it('overrides defaults per field for just one PUT', async () => {
+		const storage = R2({
+			...credentials,
+			accountId: 'acct',
+			bucket: 'media',
+			defaultHeaders: { cacheControl: 'private', contentDisposition: 'attachment' },
+		});
+		const ticket = await storage.createUploadTicket({ ...png, headers: { cacheControl: 'no-cache' } });
+		expect(ticket.headers).toMatchObject({ 'cache-control': 'no-cache', 'content-disposition': 'attachment' });
+		expect((await storage.createUploadTicket(png)).headers?.['cache-control']).toBe('private');
+		expect(new URL(await storage.createDownloadUrl('cat.png')).searchParams.get('X-Amz-SignedHeaders')).toBe(
+			'host',
+		);
+	});
+
+	it('checks the KMS key against the effective encryption setting', async () => {
+		const storage = new S3({
+			...credentials,
+			region: 'us-east-1',
+			bucket: 'media',
+			defaultHeaders: { serverSideEncryption: 'aws:kms', kmsKeyId: 'alias/default' },
+		});
+		const ticket = await storage.createUploadTicket({ ...png, headers: { kmsKeyId: 'alias/override' } });
+		expect(ticket.headers?.['x-amz-server-side-encryption-aws-kms-key-id']).toBe('alias/override');
+		await expect(
+			storage.createUploadTicket({ ...png, headers: { serverSideEncryption: 'AES256' } }),
+		).rejects.toMatchObject({
+			code: 'validation',
+		});
+	});
+
+	it.each<Record<string, unknown>>([
+		{ acl: 'public-read' },
+		{ 'x-amz-acl': 'public-read' },
+		{ 'content-type': 'text/plain' },
+		{ 'bad name': 'value' },
+		{ ['__proto__']: 'value' },
+		{ constructor: 'value' },
+		{ cacheControl: 'private\r\n' },
+		{ contentDisposition: 'café' },
+		{ contentEncoding: '  ' },
+		{ cacheControl: 123 },
+		{ storageClass: 'unknown' },
+		{ serverSideEncryption: 'other' },
+		{ kmsKeyId: 'alias/uploads' },
+		{ serverSideEncryption: 'AES256', kmsKeyId: 'alias/uploads' },
+	])('rejects invalid headers %j from JavaScript callers', async headers => {
+		await expect(s3.createUploadTicket({ ...png, headers: headers as S3ObjectHeaders })).rejects.toMatchObject({
+			code: 'validation',
+		});
+	});
+
+	it('rejects raw headers in defaults even if a ticket supplies valid overrides', async () => {
+		const storage = new S3({
+			...credentials,
+			region: 'us-east-1',
+			bucket: 'media',
+			// @ts-expect-error Only named object options are accepted.
+			defaultHeaders: { 'x-amz-acl': 'public-read' },
+		});
+		await expect(
+			storage.createUploadTicket({ ...png, headers: { cacheControl: 'private' } }),
+		).rejects.toMatchObject({
+			code: 'validation',
+		});
 	});
 });
 

@@ -75,7 +75,7 @@ flowchart TB
     end
 
     subgraph server ["🔒 Server / edge only"]
-        SV["<b>uplifty/server</b><br/>S3 + SigV4 signer<br/><i>4.2 kB gzipped</i>"]
+        SV["<b>uplifty/server</b><br/>S3 + SigV4 signer<br/><i>4.6 kB gzipped</i>"]
         K["🔑 accessKeyId<br/>🔑 secretAccessKey"]
         SV -.holds.-> K
     end
@@ -140,6 +140,8 @@ export async function POST(request: Request) {
 	}
 }
 ```
+
+For S3 and its presets, set `defaultHeaders` on the server or pass `headers` to `createUploadTicket` for a single file, e.g. `headers: { cacheControl: 'private, max-age=60' }`. [Allow the corresponding headers in bucket CORS](docs/aws-s3-setup.md#optional-object-headers). No browser changes are needed.
 
 ### 2. Upload from the browser
 

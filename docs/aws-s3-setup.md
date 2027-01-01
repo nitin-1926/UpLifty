@@ -84,6 +84,23 @@ Line by line:
 - **`AllowedHeaders`** — Uplifty signs `content-type`, so the browser must be permitted to send it. `content-length` is signed too, but it is a forbidden header name that the browser sets itself and never lists in a preflight, so it does not belong here. **If you pass `metadata` to `createUploadTicket`, every key must also be listed here** as `x-amz-meta-<key>`, or the upload is blocked. This trips people up because the server-side code looks correct.
 - **`ExposeHeaders: ["ETag"]`** — without it the upload still succeeds, but `result.etag` comes back `undefined`. The browser hides response headers unless they are explicitly exposed.
 
+### Optional object headers
+
+Choose object headers on your server, not from an untrusted request body. For example, to serve a PDF as a private download:
+
+```ts
+const ticket = await storage.createUploadTicket({
+	fileName: 'report.pdf',
+	contentType: 'application/pdf',
+	size: 1024,
+	headers: { cacheControl: 'private, no-store', contentDisposition: 'attachment' },
+});
+```
+
+Replace `AllowedHeaders` in the rule above with `["content-type", "cache-control", "content-disposition"]`. Include any headers set via `defaultHeaders` and any metadata too. Otherwise the browser can block the PUT at preflight. The client sends `ticket.headers` as signed; do not drop or change them.
+
+These are [named options](api.md#s3-object-headers), not a general header passthrough. There is no `acl` option: a canned ACL such as `public-read` could expose an object intended to be private. Manage access through bucket policy instead.
+
 ## Step 3 — Create an IAM user with a least-privilege policy
 
 Uplifty needs credentials that can write objects to one bucket. Not read your other buckets, not delete your infrastructure. Scope them tightly — a leaked key that can only write to `uploads/` inside one bucket is an incident you can recover from.

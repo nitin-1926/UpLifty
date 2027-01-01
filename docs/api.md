@@ -112,6 +112,7 @@ const storage = new S3({
 | `expiresIn`           | `number`   | `900`   | Default ticket lifetime in seconds.                                                                      |
 | `maxSize`             | `number`   | —       | Largest upload permitted, in bytes. **Enforced** — rejected before signing and bound into the signature. |
 | `allowedContentTypes` | `string[]` | —       | Allowlist supporting `image/*`, which includes SVG. Every comma-separated type in the value must be allowed. **Enforced** at signing time. |
+| `defaultHeaders`      | `S3ObjectHeaders` | — | Object headers for PUT tickets. See [the CORS example](aws-s3-setup.md#optional-object-headers). |
 
 Throws `UpliftyError` with code `config` if a required option is missing or malformed.
 
@@ -138,10 +139,26 @@ const ticket = await storage.createUploadTicket({
 | `prefix`      | `string`                | Overrides the instance prefix for this ticket only.                                               |
 | `expiresIn`   | `number`                | Overrides the instance lifetime for this ticket only. Must be an integer from 1 to 604800 (7 days); anything else throws `config`. |
 | `metadata`    | `Record<string,string>` | Written as `x-amz-meta-*`. Values must be ASCII; encode anything else. **Every key must also appear in the bucket's CORS `AllowedHeaders`.**   |
+| `headers`     | `S3ObjectHeaders`       | Overrides `defaultHeaders` per field for this PUT. Omitted or `undefined` fields inherit the default. |
 
 Generated keys look like `users/42/a1b2c3d4-e5f6-…-holiday-photo.jpg` — a UUID for collision-freedom, plus the sanitized original name so buckets stay debuggable. A per-ticket `prefix` **replaces** the instance `prefix`; it does not nest inside it.
 
 Throws `UpliftyError` with code `validation` when a file breaks a configured constraint. Return a 400 for it: the client treats a 500 as transient and retries.
+
+#### S3 object headers
+
+`S3ObjectHeaders` is exported from `uplifty/server`. Use the option names below, not raw HTTP names. The HTTP names go in your bucket's CORS `AllowedHeaders`.
+
+| Option | HTTP name | Accepted values |
+| ------ | --------- | --------------- |
+| `cacheControl` | `cache-control` | e.g. `private, max-age=60` |
+| `contentDisposition` | `content-disposition` | e.g. `attachment; filename="report.pdf"` |
+| `contentEncoding` | `content-encoding` | e.g. `gzip` if the file is already compressed |
+| `storageClass` | `x-amz-storage-class` | `STANDARD`, `STANDARD_IA`, `INTELLIGENT_TIERING`, `GLACIER_IR` |
+| `serverSideEncryption` | `x-amz-server-side-encryption` | `AES256`, `aws:kms` |
+| `kmsKeyId` | `x-amz-server-side-encryption-aws-kms-key-id` | Requires `aws:kms` after merging defaults. The uploader can see this ID. |
+
+Values must be non-empty printable ASCII. Unknown options and invalid values throw `UpliftyError` with code `validation` when creating a ticket. Check which storage classes and encryption modes your provider supports.
 
 ### `createDownloadUrl(key, expiresIn?) → Promise<string>`
 
@@ -169,7 +186,7 @@ Tigris({ accessKeyId, secretAccessKey, bucket });
 Supabase({ projectRef, region, accessKeyId, secretAccessKey, bucket });
 ```
 
-Every preset also accepts the shared `S3` options — `prefix`, `maxSize`, `allowedContentTypes`, `expiresIn`, `publicUrl`, `sessionToken`.
+Every preset also accepts the shared `S3` options — `prefix`, `maxSize`, `allowedContentTypes`, `expiresIn`, `publicUrl`, `sessionToken`, `defaultHeaders`.
 
 ## `new CloudflareImages(options)`
 
