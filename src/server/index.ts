@@ -15,7 +15,7 @@
  * @packageDocumentation
  */
 
-export { S3, type S3Options, type CreateUploadTicketOptions } from './s3';
+export { S3, type S3Options, type S3ObjectHeaders, type CreateUploadTicketOptions } from './s3';
 export { R2, Spaces, MinIO, Backblaze, Wasabi, Tigris, Supabase } from './presets';
 
 // Providers that are not S3-compatible, so they do not go through the signer.

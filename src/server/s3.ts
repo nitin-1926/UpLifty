@@ -21,6 +21,67 @@ const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 /** RFC 7230 token characters - the only thing legal in an HTTP header name. */
 const HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/;
 
+const STORAGE_CLASSES = ['STANDARD', 'STANDARD_IA', 'INTELLIGENT_TIERING', 'GLACIER_IR'] as const;
+const ENCRYPTION_METHODS = ['AES256', 'aws:kms'] as const;
+
+/** Standard object headers for a signed S3 PUT. Choose these on the server. */
+export interface S3ObjectHeaders {
+	/** Cache policy, e.g. `private, max-age=60` (seconds). */
+	cacheControl?: string;
+	/** How to present the file, e.g. `attachment; filename="report.pdf"`. */
+	contentDisposition?: string;
+	/** Encoding already applied to the bytes, e.g. `gzip`. Does not compress the file. */
+	contentEncoding?: string;
+	/** Storage tier, subject to provider support. */
+	storageClass?: (typeof STORAGE_CLASSES)[number];
+	/** Encryption at rest. */
+	serverSideEncryption?: (typeof ENCRYPTION_METHODS)[number];
+	/** Requires `serverSideEncryption: 'aws:kms'`. Visible to the uploader. */
+	kmsKeyId?: string;
+}
+
+const OBJECT_HEADERS: Record<keyof S3ObjectHeaders, string> = {
+	cacheControl: 'cache-control',
+	contentDisposition: 'content-disposition',
+	contentEncoding: 'content-encoding',
+	storageClass: 'x-amz-storage-class',
+	serverSideEncryption: 'x-amz-server-side-encryption',
+	kmsKeyId: 'x-amz-server-side-encryption-aws-kms-key-id',
+};
+
+const objectHeaders = (...sources: (S3ObjectHeaders | undefined)[]): Record<string, string> => {
+	const headers: Record<string, string> = {};
+	for (const source of sources) {
+		if (source === undefined) continue;
+		if (!source || typeof source !== 'object' || Array.isArray(source)) {
+			throw new UpliftyError('validation', 'S3 headers must be an object');
+		}
+		for (const [name, value] of Object.entries(source)) {
+			// Only the mapped names may be signed. In particular, never accept an ACL.
+			if (!HEADER_NAME_PATTERN.test(name) || !Object.hasOwn(OBJECT_HEADERS, name)) {
+				throw new UpliftyError('validation', `Unsupported S3 header "${name}"`);
+			}
+			if (value === undefined) continue;
+			if (
+				typeof value !== 'string' ||
+				!value.trim() ||
+				CONTROL_CHARS.test(value) ||
+				NON_ASCII.test(value) ||
+				(name === 'storageClass' && !(STORAGE_CLASSES as readonly string[]).includes(value)) ||
+				(name === 'serverSideEncryption' && !(ENCRYPTION_METHODS as readonly string[]).includes(value))
+			) {
+				throw new UpliftyError('validation', `Invalid S3 header value for "${name}"`);
+			}
+			// Browsers strip surrounding whitespace before sending the header.
+			headers[OBJECT_HEADERS[name as keyof S3ObjectHeaders]] = value.trim();
+		}
+	}
+	if (headers[OBJECT_HEADERS.kmsKeyId] && headers[OBJECT_HEADERS.serverSideEncryption] !== 'aws:kms') {
+		throw new UpliftyError('validation', 'kmsKeyId requires aws:kms encryption');
+	}
+	return headers;
+};
+
 export interface S3Options {
 	accessKeyId: string;
 	secretAccessKey: string;
@@ -58,6 +119,8 @@ export interface S3Options {
 	maxSize?: number;
 	/** Allowlist of content types. Supports `image/*` wildcards. Empty means allow all. */
 	allowedContentTypes?: string[];
+	/** Signed PUT headers shared by all tickets. Allow their HTTP names in the bucket's CORS rule. */
+	defaultHeaders?: S3ObjectHeaders;
 }
 
 export interface CreateUploadTicketOptions {
@@ -78,6 +141,8 @@ export interface CreateUploadTicketOptions {
 	 * used here must also appear in the bucket's CORS `AllowedHeaders`.
 	 */
 	metadata?: Record<string, string>;
+	/** Signed object headers. Overrides `defaultHeaders` per field. Include each in CORS `AllowedHeaders`. */
+	headers?: S3ObjectHeaders;
 }
 
 /**
@@ -236,6 +301,7 @@ export class S3 {
 		const signedHeaders: Record<string, string> = {
 			'content-type': contentType,
 			'content-length': String(size),
+			...objectHeaders(this.options.defaultHeaders, options.headers),
 		};
 		for (const [name, value] of Object.entries(metadata ?? {})) {
 			signedHeaders[`x-amz-meta-${name.toLowerCase()}`] = value;

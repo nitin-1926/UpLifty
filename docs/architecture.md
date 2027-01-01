@@ -115,7 +115,7 @@ The binding is the important part. `createUploadTicket` signs these headers:
 const signedHeaders = {
 	'content-type': contentType,
 	'content-length': String(size),
-	// plus x-amz-meta-* for any metadata
+	// plus any configured object headers and x-amz-meta-* metadata
 };
 ```
 
@@ -226,7 +226,7 @@ Aggregate progress is byte-weighted, so a 40 MB video and a 40 kB thumbnail do n
 | Entry point       | Gzipped  | Contents                              |
 | ----------------- | -------- | ------------------------------------- |
 | `uplifty`         | ~4.8 kB  | Client, XHR redeemer, errors, MIME    |
-| `uplifty/server`  | ~9.8 kB  | Every provider. An app that imports only `S3` ships ~4.2 kB |
+| `uplifty/server`  | ~10.3 kB | Every provider. An app that imports only `S3` ships ~4.6 kB |
 | `uplifty/react`   | ~5.6 kB  | `useUpload` + the client it wraps     |
 
 Zero runtime dependencies. `sideEffects: false` and separate entry points mean a browser bundle importing only `uplifty` never sees a byte of the server code. Budgets are asserted in CI, so a regression fails the build instead of quietly tripling what visitors download.
